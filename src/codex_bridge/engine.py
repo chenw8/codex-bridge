@@ -20,6 +20,8 @@ from .config import (
 )
 from .ledger import BridgeLedger
 from .rollout import (
+    extract_async_question_item,
+    extract_error_message,
     find_rollout_path,
     has_pending_queue_items,
     parse_rollout_summary,
@@ -72,6 +74,44 @@ def _permissions_approval_response(params: Dict[str, Any], decision: Optional[st
             "scope": "session" if accepted and decision == "acceptForSession" else "turn"}
 
 
+def _build_user_input_answers(
+    params: Dict[str, Any],
+    reply_text: str,
+    explicit_answers: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, List[str]]]:
+    """Build protocol-compliant ToolRequestUserInputResponse.answers keyed by question id."""
+    def _norm(val: Any) -> Dict[str, List[str]]:
+        if isinstance(val, dict) and isinstance(val.get("answers"), list):
+            return {"answers": [str(x) for x in val["answers"]]}
+        if isinstance(val, list):
+            return {"answers": [str(x) for x in val]}
+        return {"answers": [str(val)]}
+
+    if isinstance(explicit_answers, dict) and explicit_answers:
+        return {str(k): _norm(v) for k, v in explicit_answers.items()}
+
+    questions = params.get("questions") if isinstance(params, dict) else None
+    q_ids = [
+        str(q["id"])
+        for q in (questions or [])
+        if isinstance(q, dict) and q.get("id")
+    ]
+
+    # Allow passing a JSON mapping keyed by question IDs inside reply_text
+    if reply_text and reply_text.strip().startswith("{"):
+        try:
+            parsed = json.loads(reply_text)
+            if isinstance(parsed, dict) and parsed:
+                if not q_ids or any(qid in parsed for qid in q_ids):
+                    return {str(k): _norm(v) for k, v in parsed.items()}
+        except Exception:
+            pass
+
+    if q_ids:
+        return {qid: {"answers": [reply_text]} for qid in q_ids}
+    return {"answer": {"answers": [reply_text]}}
+
+
 _SANDBOX_TO_PERMISSION_PROFILE = {
     "read-only": ":read-only",
     "workspace-write": ":workspace",
@@ -79,6 +119,9 @@ _SANDBOX_TO_PERMISSION_PROFILE = {
 }
 
 DESKTOP_MONITOR_MIN_TIMEOUT = 3600.0
+HEADLESS_EXECUTION_MIN_TIMEOUT = 3600.0
+ASYNC_QUESTION_TOOLS = ("request_user_input_async", "send_message_to_user_async")
+TERMINAL_RUN_STATUSES = ("completed", "failed", "aborted", "timeout", "cancelled", "interrupted")
 
 
 def _sandbox_to_permission_profile(sandbox: Optional[str]) -> Optional[str]:
@@ -121,7 +164,13 @@ def _check_permission_hook_trust(rpc: Any, cwd: str) -> Optional[str]:
 
 
 class _ActiveRun:
-    def __init__(self, run_id: str, thread_id: str, mode: str):
+    def __init__(
+        self,
+        run_id: str,
+        thread_id: str,
+        mode: str,
+        any_changed: Optional[threading.Condition] = None,
+    ):
         self.run_id = run_id
         self.thread_id = thread_id
         self.mode = mode
@@ -130,7 +179,9 @@ class _ActiveRun:
         self.rpc: Optional[StdioAppServerClient] = None
         self.stop_event = threading.Event()
         self.state_changed = threading.Condition()
+        self._any_changed = any_changed
         self.pending_callbacks: Dict[str, Tuple[Any, threading.Event, Dict[str, Any]]] = {}
+        self.seen_question_ids: set = set()
         self.final_message: Optional[str] = None
         self.error: Optional[str] = None
         self.recent_items: List[Dict[str, Any]] = []
@@ -140,14 +191,51 @@ class _ActiveRun:
             if status is not None:
                 self.status = status
             self.state_changed.notify_all()
+        if self._any_changed is not None:
+            with self._any_changed:
+                self._any_changed.notify_all()
 
 
 class CodexBridgeEngine:
     def __init__(self, ledger: Optional[BridgeLedger] = None):
         self.ledger = ledger or BridgeLedger()
         self._runs_lock = threading.Lock()
+        self._any_state_changed = threading.Condition()
         self._active_runs: Dict[str, _ActiveRun] = {}
         self._cb_to_run: Dict[str, str] = {}
+
+    def _record_async_question(
+        self,
+        active: _ActiveRun,
+        item: Any,
+        turn_id: Optional[str] = None,
+    ) -> Optional[str]:
+        q_info = extract_async_question_item(item)
+        if not q_info:
+            return None
+        dedupe_key = q_info.get("item_id") or f"{q_info['tool_name']}:{q_info.get('text', '')[:120]}"
+        if dedupe_key in active.seen_question_ids:
+            return None
+        active.seen_question_ids.add(dedupe_key)
+        effective_turn_id = turn_id or active.turn_id
+        cb_id = self.ledger.create_callback(
+            run_id=active.run_id,
+            thread_id=active.thread_id,
+            turn_id=effective_turn_id,
+            tool_name=q_info["tool_name"],
+            request_payload=q_info,
+        )
+        self.ledger.record_event(
+            source="codex_question",
+            event_type="user_question_requested",
+            payload={"callback_id": cb_id, **q_info},
+            thread_id=active.thread_id,
+            turn_id=effective_turn_id,
+            run_id=active.run_id,
+        )
+        self.ledger.update_run(active.run_id, status="waiting_for_leader")
+        active.notify("waiting_for_leader")
+        return cb_id
 
     # ------------------------------------------------------------------
     # Capabilities & health
@@ -156,7 +244,14 @@ class CodexBridgeEngine:
         codex_bin = find_codex_bin()
         version = None
         try:
-            v = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=5)
+            v = subprocess.run(
+                [codex_bin, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
             if v.returncode == 0:
                 version = v.stdout.strip()
         except Exception:
@@ -222,6 +317,7 @@ class CodexBridgeEngine:
         open_desktop: Optional[bool] = None,
         wait: bool = True,
         timeout_seconds: float = 300.0,
+        execution_timeout_seconds: Optional[float] = None,
         developer_instructions: Optional[str] = None,
         collaboration_mode: Optional[str] = None,
         approved_plan: Optional[str] = None,
@@ -242,8 +338,17 @@ class CodexBridgeEngine:
             raise ValueError("Either `prompt` or `goal` must be provided.")
 
         # Auto-upgrade to headless_rpc if features requiring active RPC stream are requested
+        mode_switched_reason: Optional[str] = None
         if mode == "desktop_live" and (output_schema is not None or enable_ask_leader or dynamic_tools):
+            reasons = []
+            if output_schema is not None:
+                reasons.append("output_schema")
+            if enable_ask_leader:
+                reasons.append("enable_ask_leader")
+            if dynamic_tools:
+                reasons.append("dynamic_tools")
             mode = "headless_rpc"
+            mode_switched_reason = f"auto-switched from desktop_live to headless_rpc for {', '.join(reasons)}"
 
         if open_desktop is None:
             open_desktop = mode == "desktop_live"
@@ -297,6 +402,7 @@ class CodexBridgeEngine:
                 open_desktop=open_desktop,
                 wait=wait,
                 timeout_seconds=timeout_seconds,
+                execution_timeout_seconds=execution_timeout_seconds,
             )
         if mode == "headless_rpc":
             return self._start_headless_rpc(
@@ -319,6 +425,8 @@ class CodexBridgeEngine:
                 open_desktop=open_desktop,
                 wait=wait,
                 timeout_seconds=timeout_seconds,
+                execution_timeout_seconds=execution_timeout_seconds,
+                mode_switched_reason=mode_switched_reason,
             )
         raise ValueError(f"Unsupported mode: {mode}. Use 'desktop_live' or 'headless_rpc'.")
 
@@ -352,6 +460,7 @@ class CodexBridgeEngine:
         wait: bool,
         timeout_seconds: float,
         trust_project: bool = True,
+        execution_timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         # Step 1: Ultra-fast (~0.15s) lightweight stdio app-server creates the thread,
         # persists settings via thread/settings/update (so Codex Desktop honors model,
@@ -395,6 +504,13 @@ class CodexBridgeEngine:
             if approved_plan is not None:
                 rpc.request("thread/prepareApprovedPlan", {"threadId": tid, "markdown": approved_plan}, timeout=10.0)
 
+            # Materialize the rollout JSONL before persisting settings so `thread_settings_applied`
+            # is written to disk and honored when Codex Desktop resumes the thread.
+            try:
+                rpc.request("thread/name/set", {"threadId": tid, "name": title}, timeout=10.0)
+            except Exception:
+                pass
+
             # Persist settings into the rollout JSONL (`thread_settings_applied`) so Codex Desktop
             # preserves them instead of falling back to ~/.codex/config.toml defaults on resume.
             resolved_model = model or thread_obj.get("model") or (read_thread_db_metadata(tid) or {}).get("model")
@@ -417,18 +533,39 @@ class CodexBridgeEngine:
                     effort,
                     thread_params.get("developerInstructions"),
                 )
+            settings_sent = False
             try:
                 rpc.request("thread/settings/update", settings_payload, timeout=10.0)
+                settings_sent = True
             except Exception as e:
                 # Retry without `permissions` if an older Codex build rejects named permission profiles
                 if "permissions" in settings_payload:
                     fallback_payload = {k: v for k, v in settings_payload.items() if k != "permissions"}
                     try:
                         rpc.request("thread/settings/update", fallback_payload, timeout=10.0)
+                        settings_sent = True
                     except Exception as e2:
                         warnings.append(f"Failed to persist thread settings for Desktop: {e2}")
                 else:
                     warnings.append(f"Failed to persist thread settings for Desktop: {e}")
+
+            if settings_sent:
+                events_q = getattr(rpc, "events", None)
+                if isinstance(events_q, queue.Queue):
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        try:
+                            ev = events_q.get(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+                        except queue.Empty:
+                            continue
+                        if ev is None:
+                            break
+                        if (
+                            isinstance(ev, dict)
+                            and ev.get("method") == "thread/settings/updated"
+                            and (ev.get("params") or {}).get("threadId") == tid
+                        ):
+                            break
 
             if leader_approval:
                 hook_warn = _check_permission_hook_trust(rpc, cwd)
@@ -436,10 +573,6 @@ class CodexBridgeEngine:
                     warnings.append(hook_warn)
 
             rollout_path = thread_obj.get("path")
-            try:
-                rpc.request("thread/name/set", {"threadId": tid, "name": title}, timeout=10.0)
-            except Exception:
-                pass
             if effective_goal:
                 goal_params: Dict[str, Any] = {
                     "threadId": tid,
@@ -450,6 +583,11 @@ class CodexBridgeEngine:
                 if goal_token_budget is not None:
                     goal_params["tokenBudget"] = int(goal_token_budget)
                 rpc.request("thread/goal/set", goal_params, timeout=10.0)
+
+            try:
+                rpc.request("thread/unsubscribe", {"threadId": tid}, timeout=5.0)
+            except Exception:
+                pass
         finally:
             rpc.close()
 
@@ -483,7 +621,7 @@ class CodexBridgeEngine:
         queue_warning = None
         if not effective_goal and prompt:
             q_cmd = [find_codex_bin(), "queue", "--thread", tid, "--message", prompt]
-            q_res = subprocess.run(q_cmd, capture_output=True, text=True, timeout=15)
+            q_res = subprocess.run(q_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if q_res.returncode != 0:
                 self.ledger.update_run(run_id, status="failed", error=q_res.stderr.strip())
                 raise RuntimeError(f"codex queue failed: {q_res.stderr.strip()}")
@@ -500,6 +638,8 @@ class CodexBridgeEngine:
                     [find_codex_bin(), "queue", "--thread", tid, "--message", "", "--resume"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=10,
                 )
             except Exception as e:
@@ -507,11 +647,15 @@ class CodexBridgeEngine:
                 warnings.append(queue_warning)
 
         # Step 4: Spawn background read-only rollout tailer with decoupled long watch horizon
-        active = _ActiveRun(run_id=run_id, thread_id=tid, mode="desktop_live")
+        active = _ActiveRun(run_id=run_id, thread_id=tid, mode="desktop_live", any_changed=self._any_state_changed)
         with self._runs_lock:
             self._active_runs[run_id] = active
 
-        monitor_timeout = max(float(timeout_seconds), DESKTOP_MONITOR_MIN_TIMEOUT)
+        monitor_timeout = (
+            float(execution_timeout_seconds)
+            if execution_timeout_seconds is not None
+            else max(float(timeout_seconds), DESKTOP_MONITOR_MIN_TIMEOUT)
+        )
         t = threading.Thread(
             target=self._tail_desktop_worker,
             args=(active, rollout_path, start_offset, monitor_timeout),
@@ -528,6 +672,7 @@ class CodexBridgeEngine:
                 "title": title,
                 "deep_link": deep_link,
                 "opened_desktop": opened,
+                "execution_timeout_seconds": monitor_timeout,
                 "warning": queue_warning or (warnings[0] if warnings else None),
                 "warnings": warnings,
             }
@@ -545,11 +690,15 @@ class CodexBridgeEngine:
         timeout_seconds: float,
     ) -> None:
         def _poll_callbacks() -> None:
-            pending = any(c["run_id"] == active.run_id and c["tool_name"] == "PermissionRequest"
-                          for c in self.ledger.list_callbacks(status="pending", limit=-1))
+            pending = any(
+                c["run_id"] == active.run_id
+                and c["tool_name"] in ("PermissionRequest", *ASYNC_QUESTION_TOOLS)
+                for c in self.ledger.list_callbacks(status="pending", limit=-1)
+            )
             if pending:
-                self.ledger.update_run(active.run_id, status="waiting_for_leader")
-                active.notify("waiting_for_leader")
+                if active.status != "waiting_for_leader":
+                    self.ledger.update_run(active.run_id, status="waiting_for_leader")
+                    active.notify("waiting_for_leader")
             elif active.status == "waiting_for_leader":
                 self.ledger.update_run(active.run_id, status="running")
                 active.notify("running")
@@ -568,7 +717,10 @@ class CodexBridgeEngine:
             def _on_ev(p: Dict[str, Any]) -> None:
                 pt = p.get("type")
                 if pt == "task_started":
-                    active.turn_id = p.get("turn_id")
+                    tid = p.get("turn_id")
+                    if tid:
+                        active.turn_id = tid
+                        self.ledger.update_run(active.run_id, turn_id=tid)
                 elif pt == "item_completed":
                     it = p.get("item") or {}
                     itype = it.get("type")
@@ -576,6 +728,8 @@ class CodexBridgeEngine:
                         active.recent_items.append({"type": itype, "id": it.get("id")})
                         if len(active.recent_items) > 30:
                             active.recent_items.pop(0)
+                    if itype == "AgentMessage":
+                        self._record_async_question(active, it, p.get("turn_id"))
 
             status, payload, _ = tail_rollout_for_completion(
                 rollout_path=rp or "",
@@ -586,11 +740,19 @@ class CodexBridgeEngine:
                 stop_flag=active.stop_event.is_set,
                 ignore_aborted_before_started=True,
             )
+            if payload.get("turn_id") and not active.turn_id:
+                active.turn_id = payload.get("turn_id")
             final_msg = payload.get("last_agent_message")
-            err = None if status == "completed" else payload.get("reason")
+            err = None if status == "completed" else (extract_error_message(payload.get("error")) or payload.get("reason"))
             active.final_message = final_msg
             active.error = err
-            self.ledger.update_run(active.run_id, status=status, last_message=final_msg, error=err)
+            self.ledger.update_run(
+                active.run_id,
+                status=status,
+                turn_id=active.turn_id,
+                last_message=final_msg,
+                error=err,
+            )
             self.ledger.record_event(
                 source="bridge_tailer",
                 event_type=f"run_{status}",
@@ -632,6 +794,8 @@ class CodexBridgeEngine:
         open_desktop: bool,
         wait: bool,
         timeout_seconds: float,
+        execution_timeout_seconds: Optional[float] = None,
+        mode_switched_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         rpc = StdioAppServerClient(lightweight=True)
         try:
@@ -681,9 +845,21 @@ class CodexBridgeEngine:
             rpc.close()
             raise
 
+        exec_timeout = (
+            float(execution_timeout_seconds)
+            if execution_timeout_seconds is not None
+            else max(float(timeout_seconds), HEADLESS_EXECUTION_MIN_TIMEOUT)
+        )
+        run_meta: Dict[str, Any] = {
+            "leader_approval": leader_approval,
+            "execution_timeout_seconds": exec_timeout,
+        }
+        if mode_switched_reason:
+            run_meta["mode_switched_reason"] = mode_switched_reason
         deep_link = thread_deep_link(tid)
         run_id = self.ledger.create_run(
             thread_id=tid,
+            turn_id=turn_id,
             mode="headless_rpc",
             cwd=cwd,
             status="running",
@@ -697,10 +873,10 @@ class CodexBridgeEngine:
             goal_objective=effective_goal,
             rollout_path=rollout_path,
             deep_link=deep_link,
-            meta={"leader_approval": leader_approval},
+            meta=run_meta,
         )
 
-        active = _ActiveRun(run_id=run_id, thread_id=tid, mode="headless_rpc")
+        active = _ActiveRun(run_id=run_id, thread_id=tid, mode="headless_rpc", any_changed=self._any_state_changed)
         active.rpc = rpc
         active.turn_id = turn_id
         with self._runs_lock:
@@ -708,13 +884,13 @@ class CodexBridgeEngine:
 
         t = threading.Thread(
             target=self._rpc_worker_loop,
-            args=(active, open_desktop, timeout_seconds),
+            args=(active, open_desktop, exec_timeout),
             daemon=True,
         )
         t.start()
 
         if not wait:
-            return {
+            out: Dict[str, Any] = {
                 "run_id": run_id,
                 "thread_id": tid,
                 "turn_id": turn_id,
@@ -722,7 +898,11 @@ class CodexBridgeEngine:
                 "status": "running",
                 "title": title,
                 "deep_link": deep_link,
+                "execution_timeout_seconds": exec_timeout,
             }
+            if mode_switched_reason:
+                out["mode_switched_reason"] = mode_switched_reason
+            return out
 
         return self.wait(run_ids=[run_id], timeout_seconds=timeout_seconds)["runs"][0]
 
@@ -834,7 +1014,16 @@ class CodexBridgeEngine:
                         if got_reply:
                             decision = holder.get("decision") or ("accept" if holder.get("success", True) else "decline")
                             if method == "item/tool/requestUserInput":
-                                rpc.reply(req_id, {"answers": holder.get("answers") or {"answer": {"answers": [holder.get("reply_text", "")]}}})
+                                rpc.reply(
+                                    req_id,
+                                    {
+                                        "answers": _build_user_input_answers(
+                                            params,
+                                            str(holder.get("reply_text", "")),
+                                            holder.get("answers"),
+                                        )
+                                    },
+                                )
                             elif method == "item/permissions/requestApproval":
                                 rpc.reply(req_id, _permissions_approval_response(
                                     params, holder.get("decision"), holder.get("success", True)))
@@ -844,20 +1033,29 @@ class CodexBridgeEngine:
                             active.notify("running")
                         else:
                             self.ledger.expire_callback(cb_id)
-                            rpc.reply(req_id, _permissions_approval_response(params, "decline")
-                                      if method == "item/permissions/requestApproval" else {"decision": "decline"})
+                            if method == "item/tool/requestUserInput":
+                                rpc.reply(req_id, {"answers": {}})
+                            else:
+                                rpc.reply(req_id, _permissions_approval_response(params, "decline")
+                                          if method == "item/permissions/requestApproval" else {"decision": "decline"})
                         continue
 
                 # ServerNotification
                 method = obj.get("method")
                 params = obj.get("params") or {}
                 if method == "turn/started":
-                    active.turn_id = (params.get("turn") or {}).get("id") or active.turn_id
+                    tid = (params.get("turn") or {}).get("id") or active.turn_id
+                    if tid:
+                        active.turn_id = tid
+                        self.ledger.update_run(active.run_id, turn_id=tid)
                 elif method == "item/completed":
                     item = params.get("item") or {}
                     itype = item.get("type")
-                    if itype == "agentMessage" and item.get("phase") == "final_answer":
-                        final_answer = item.get("text")
+                    if itype == "agentMessage":
+                        if extract_async_question_item(item):
+                            self._record_async_question(active, item, params.get("turnId") or active.turn_id)
+                        elif item.get("phase") == "final_answer":
+                            final_answer = item.get("text")
                     if itype in ("commandExecution", "fileChange", "mcpToolCall", "agentMessage"):
                         active.recent_items.append({"type": itype, "id": item.get("id")})
                         if len(active.recent_items) > 30:
@@ -865,12 +1063,15 @@ class CodexBridgeEngine:
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
                     t_status = turn.get("status", "completed")
-                    status = "completed" if t_status in ("completed", None) else t_status
-                    if turn.get("error"):
-                        err = str(turn["error"])
+                    turn_err = extract_error_message(turn.get("error"))
+                    if turn_err:
+                        err = turn_err
+                        status = "failed" if t_status in ("completed", None) else t_status
+                    else:
+                        status = "completed" if t_status in ("completed", None) else t_status
                     break
                 elif method == "error":
-                    err = json.dumps(params, ensure_ascii=False)
+                    err = extract_error_message(params) or json.dumps(params, ensure_ascii=False)
         except Exception as e:
             status = "failed"
             err = str(e)
@@ -880,7 +1081,13 @@ class CodexBridgeEngine:
             active.rpc = None
             active.final_message = final_answer
             active.error = err
-            self.ledger.update_run(active.run_id, status=status, last_message=final_answer, error=err)
+            self.ledger.update_run(
+                active.run_id,
+                status=status,
+                turn_id=active.turn_id,
+                last_message=final_answer,
+                error=err,
+            )
             self.ledger.record_event(
                 source="bridge_rpc",
                 event_type=f"run_{status}",
@@ -912,6 +1119,7 @@ class CodexBridgeEngine:
         open_desktop: Optional[bool] = None,
         wait: bool = True,
         timeout_seconds: float = 300.0,
+        execution_timeout_seconds: Optional[float] = None,
         collaboration_mode: Optional[str] = None,
         leader_approval: Optional[bool] = None,
     ) -> Dict[str, Any]:
@@ -935,9 +1143,12 @@ class CodexBridgeEngine:
         cwd = (prev or {}).get("cwd") or (db_meta or {}).get("cwd") or os.getcwd()
         rollout_path = (prev or {}).get("rollout_path") or (db_meta or {}).get("rollout_path") or find_rollout_path(thread_id)
 
+        mode_switched_reason: Optional[str] = None
         if mode == "auto":
             if collaboration_mode is not None or output_schema is not None or any(x is not None for x in (model, effort, sandbox, approval_policy, approvals_reviewer)):
                 mode = "headless_rpc"
+                if (prev or {}).get("mode") == "desktop_live":
+                    mode_switched_reason = "auto-switched from desktop_live to headless_rpc for per-turn overrides/schema/collaboration_mode"
             else:
                 mode = (prev or {}).get("mode") or "desktop_live"
 
@@ -946,6 +1157,11 @@ class CodexBridgeEngine:
 
         if mode == "desktop_live":
             start_offset = os.path.getsize(rollout_path) if (rollout_path and os.path.exists(rollout_path)) else 0
+            monitor_timeout = (
+                float(execution_timeout_seconds)
+                if execution_timeout_seconds is not None
+                else max(float(timeout_seconds), DESKTOP_MONITOR_MIN_TIMEOUT)
+            )
             run_id = self.ledger.create_run(
                 thread_id=thread_id,
                 mode="desktop_live",
@@ -959,7 +1175,11 @@ class CodexBridgeEngine:
                 deep_link=thread_deep_link(thread_id),
                 approval_policy=approval_policy or (prev or {}).get("approval_policy"),
                 approvals_reviewer=approvals_reviewer or (prev or {}).get("approvals_reviewer"),
-                meta={**(prev or {}).get("meta", {}), "leader_approval": effective_leader_approval},
+                meta={
+                    **(prev or {}).get("meta", {}),
+                    "leader_approval": effective_leader_approval,
+                    "execution_timeout_seconds": monitor_timeout,
+                },
             )
             if leader_approval is True or collaboration_mode is not None:
                 settings: Dict[str, Any] = {"threadId": thread_id}
@@ -970,17 +1190,16 @@ class CodexBridgeEngine:
                         collaboration_mode, model or (db_meta or {}).get("model") or (prev or {}).get("model"), effort)
                 call_control_rpc(lambda rpc: rpc.request("thread/settings/update", settings, timeout=10.0))
             q_cmd = [find_codex_bin(), "queue", "--thread", thread_id, "--message", prompt]
-            q_res = subprocess.run(q_cmd, capture_output=True, text=True, timeout=15)
+            q_res = subprocess.run(q_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if q_res.returncode != 0:
                 self.ledger.update_run(run_id, status="failed", error=q_res.stderr.strip())
                 raise RuntimeError(f"codex queue failed: {q_res.stderr.strip()}")
             if open_desktop:
                 open_deep_link(thread_deep_link(thread_id))
 
-            active = _ActiveRun(run_id=run_id, thread_id=thread_id, mode="desktop_live")
+            active = _ActiveRun(run_id=run_id, thread_id=thread_id, mode="desktop_live", any_changed=self._any_state_changed)
             with self._runs_lock:
                 self._active_runs[run_id] = active
-            monitor_timeout = max(float(timeout_seconds), DESKTOP_MONITOR_MIN_TIMEOUT)
             threading.Thread(
                 target=self._tail_desktop_worker,
                 args=(active, rollout_path, start_offset, monitor_timeout),
@@ -993,6 +1212,7 @@ class CodexBridgeEngine:
                     "mode": "desktop_live",
                     "status": "running",
                     "deep_link": thread_deep_link(thread_id),
+                    "execution_timeout_seconds": monitor_timeout,
                 }
             return self.wait(run_ids=[run_id], timeout_seconds=timeout_seconds)["runs"][0]
 
@@ -1031,8 +1251,18 @@ class CodexBridgeEngine:
             rpc.close()
             raise
 
+        exec_timeout = (
+            float(execution_timeout_seconds)
+            if execution_timeout_seconds is not None
+            else max(float(timeout_seconds), HEADLESS_EXECUTION_MIN_TIMEOUT)
+        )
+        run_meta = {**(prev or {}).get("meta", {}), "leader_approval": effective_leader_approval}
+        run_meta["execution_timeout_seconds"] = exec_timeout
+        if mode_switched_reason:
+            run_meta["mode_switched_reason"] = mode_switched_reason
         run_id = self.ledger.create_run(
             thread_id=thread_id,
+            turn_id=turn_id,
             mode="headless_rpc",
             cwd=cwd,
             status="running",
@@ -1045,27 +1275,31 @@ class CodexBridgeEngine:
             approvals_reviewer=approvals_reviewer or (prev or {}).get("approvals_reviewer"),
             rollout_path=rollout_path,
             deep_link=thread_deep_link(thread_id),
-            meta={**(prev or {}).get("meta", {}), "leader_approval": effective_leader_approval},
+            meta=run_meta,
         )
-        active = _ActiveRun(run_id=run_id, thread_id=thread_id, mode="headless_rpc")
+        active = _ActiveRun(run_id=run_id, thread_id=thread_id, mode="headless_rpc", any_changed=self._any_state_changed)
         active.rpc = rpc
         active.turn_id = turn_id
         with self._runs_lock:
             self._active_runs[run_id] = active
         threading.Thread(
             target=self._rpc_worker_loop,
-            args=(active, open_desktop, timeout_seconds),
+            args=(active, open_desktop, exec_timeout),
             daemon=True,
         ).start()
         if not wait:
-            return {
+            out: Dict[str, Any] = {
                 "run_id": run_id,
                 "thread_id": thread_id,
                 "turn_id": turn_id,
                 "mode": "headless_rpc",
                 "status": "running",
                 "deep_link": thread_deep_link(thread_id),
+                "execution_timeout_seconds": exec_timeout,
             }
+            if mode_switched_reason:
+                out["mode_switched_reason"] = mode_switched_reason
+            return out
         return self.wait(run_ids=[run_id], timeout_seconds=timeout_seconds)["runs"][0]
 
     # ------------------------------------------------------------------
@@ -1117,6 +1351,7 @@ class CodexBridgeEngine:
         decision: Optional[str] = None,
         wait: bool = True,
         timeout_seconds: float = 180.0,
+        answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._runs_lock:
             run_id = self._cb_to_run.get(callback_id)
@@ -1125,18 +1360,92 @@ class CodexBridgeEngine:
         if not callback or callback["status"] != "pending":
             raise RuntimeError(f"Callback {callback_id} is not active or already expired.")
         run_id = callback["run_id"]
+        thread_id = callback["thread_id"]
+        tool_name = callback["tool_name"]
         active = active or self._find_active(run_id=run_id)
+        run_row = self.ledger.get_run(run_id=run_id)
         resolved_decision = decision if decision is not None else ("accept" if success else "decline")
         self.ledger.resolve_callback(callback_id, answer, resolved_decision)
-        self.ledger.update_run(run_id, status="running")
-        if active:
-            active.notify("running")
-            if callback_id in active.pending_callbacks:
-                _, ev, holder = active.pending_callbacks[callback_id]
-                holder.update(reply_text=answer, success=success, decision=resolved_decision)
-                ev.set()
-        if not wait:
-            return {"ok": True, "callback_id": callback_id, "run_id": run_id, "status": "resumed"}
+
+        delivered_via = "callback_rpc"
+        note: Optional[str] = None
+        if active and callback_id in active.pending_callbacks:
+            _, ev, holder = active.pending_callbacks[callback_id]
+            holder.update(reply_text=answer, success=success, decision=resolved_decision, answers=answers)
+            ev.set()
+        elif tool_name == "PermissionRequest":
+            delivered_via = "permission_hook_sqlite"
+        elif tool_name in ASYNC_QUESTION_TOOLS:
+            # Async questions (`request_user_input_async` / `send_message_to_user_async`)
+            # expect the reply as a new user message / mid-turn steer.
+            if active and active.rpc and active.turn_id:
+                try:
+                    active.rpc.request(
+                        "turn/steer",
+                        {
+                            "threadId": active.thread_id,
+                            "expectedTurnId": active.turn_id,
+                            "input": [{"type": "text", "text": answer, "text_elements": []}],
+                        },
+                        timeout=10.0,
+                    )
+                    delivered_via = "rpc_turn_steer"
+                except Exception as e:
+                    delivered_via = "rpc_turn_steer_failed"
+                    note = f"turn/steer failed ({e}); use codex_send if follow-up is still required."
+            elif (run_row or {}).get("mode") == "desktop_live":
+                steered = False
+                if active and active.turn_id:
+                    try:
+                        call_control_rpc(
+                            lambda rpc: rpc.request(
+                                "turn/steer",
+                                {
+                                    "threadId": thread_id,
+                                    "expectedTurnId": active.turn_id,
+                                    "input": [{"type": "text", "text": answer, "text_elements": []}],
+                                },
+                                timeout=5.0,
+                            )
+                        )
+                        delivered_via = "daemon_turn_steer"
+                        steered = True
+                    except Exception:
+                        steered = False
+                if not steered:
+                    q_res = subprocess.run(
+                        [find_codex_bin(), "queue", "--thread", thread_id, "--message", answer],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                    )
+                    if q_res.returncode != 0:
+                        raise RuntimeError(f"Failed to deliver async reply via codex queue: {q_res.stderr.strip()}")
+                    delivered_via = "codex_queue"
+            else:
+                delivered_via = "turn_already_ended"
+                note = "The headless_rpc turn already finished; call codex_send on this thread_id if follow-up is needed."
+
+        already_terminal = bool(run_row and run_row.get("status") in TERMINAL_RUN_STATUSES and active is None)
+        if not already_terminal:
+            self.ledger.update_run(run_id, status="running")
+            if active:
+                active.notify("running")
+
+        if not wait or already_terminal:
+            out: Dict[str, Any] = {
+                "ok": True,
+                "callback_id": callback_id,
+                "run_id": run_id,
+                "thread_id": thread_id,
+                "status": run_row["status"] if already_terminal and run_row else "resumed",
+                "delivered_via": delivered_via,
+            }
+            if note:
+                out["note"] = note
+            return out
         return self.wait(run_ids=[run_id], timeout_seconds=timeout_seconds)["runs"][0]
 
     def wait(
@@ -1144,41 +1453,82 @@ class CodexBridgeEngine:
         run_ids: Optional[List[str]] = None,
         thread_ids: Optional[List[str]] = None,
         timeout_seconds: float = 300.0,
+        return_when: str = "all",
     ) -> Dict[str, Any]:
+        if return_when not in ("all", "any"):
+            raise ValueError("return_when must be 'all' or 'any'")
         target_run_ids: List[str] = list(run_ids or [])
         for tid in (thread_ids or []):
             r = self.ledger.get_run(thread_id=tid)
             if r:
                 target_run_ids.append(r["run_id"])
+        if not target_run_ids:
+            return {"runs": []}
 
         deadline = time.time() + timeout_seconds
-        results: List[Dict[str, Any]] = []
-        for rid in target_run_ids:
-            while time.time() < deadline:
-                active = self._find_active(run_id=rid)
-                if active is None:
-                    row = self.ledger.get_run(run_id=rid)
-                    if not row or row["status"] != "running":
-                        break
-                    time.sleep(min(0.25, max(0, deadline - time.time())))
-                    continue
-                with active.state_changed:
-                    if active.status in ("completed", "failed", "aborted", "timeout", "cancelled", "interrupted", "waiting_for_leader"):
-                        break
-                    rem = max(0.2, min(1.0, deadline - time.time()))
-                    active.state_changed.wait(timeout=rem)
+        while True:
+            pending_cbs = self.ledger.list_callbacks(status="pending", limit=-1)
+            pending_by_run = {c["run_id"] for c in pending_cbs}
+            terminal_count = 0
+            any_waiting_for_leader = False
 
-            results.append(self._build_run_snapshot(rid))
-        return {"runs": results}
+            for rid in target_run_ids:
+                active = self._find_active(run_id=rid)
+                if active is not None:
+                    st = active.status
+                    if st == "waiting_for_leader" or rid in pending_by_run:
+                        any_waiting_for_leader = True
+                    elif st in TERMINAL_RUN_STATUSES:
+                        terminal_count += 1
+                else:
+                    row = self.ledger.get_run(run_id=rid)
+                    if not row:
+                        terminal_count += 1
+                    elif row["status"] == "waiting_for_leader" or (row["status"] == "running" and rid in pending_by_run):
+                        any_waiting_for_leader = True
+                    elif row["status"] != "running":
+                        terminal_count += 1
+
+            # Always surface pending Leader questions/approvals immediately, regardless of batch order.
+            if any_waiting_for_leader:
+                break
+            if return_when == "any" and terminal_count > 0:
+                break
+            if terminal_count == len(target_run_ids):
+                break
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            with self._any_state_changed:
+                self._any_state_changed.wait(timeout=min(0.25, rem))
+
+        return {"runs": [self._build_run_snapshot(rid) for rid in target_run_ids]}
+
+    def _select_run_turn(
+        self,
+        row: Dict[str, Any],
+        parsed: Dict[str, Any],
+        is_latest_run_for_thread: bool,
+    ) -> Optional[Dict[str, Any]]:
+        if row.get("turn_id") and parsed.get("target_turn"):
+            return parsed["target_turn"]
+        if is_latest_run_for_thread and not row.get("turn_id") and parsed.get("turns"):
+            return parsed["turns"][-1]
+        return None
 
     def _build_run_snapshot(self, run_id: str) -> Dict[str, Any]:
         row = self.ledger.get_run(run_id=run_id)
         if not row:
             return {"run_id": run_id, "status": "not_found"}
 
+        latest_for_thread = self.ledger.get_run(thread_id=row["thread_id"])
+        is_latest_run = bool(latest_for_thread and latest_for_thread["run_id"] == row["run_id"])
+        meta = row.get("meta") or {}
+
         out: Dict[str, Any] = {
             "run_id": row["run_id"],
             "thread_id": row["thread_id"],
+            "turn_id": row.get("turn_id"),
             "leader_task_id": row.get("leader_task_id"),
             "mode": row["mode"],
             "status": row["status"],
@@ -1191,47 +1541,75 @@ class CodexBridgeEngine:
             "error": row.get("error"),
             "plan": None,
         }
-        run_warnings = (row.get("meta") or {}).get("warnings")
-        if run_warnings:
-            out["warnings"] = run_warnings
+        if meta.get("warnings"):
+            out["warnings"] = meta["warnings"]
+        if meta.get("mode_switched_reason"):
+            out["mode_switched_reason"] = meta["mode_switched_reason"]
+        if meta.get("execution_timeout_seconds") is not None:
+            out["execution_timeout_seconds"] = meta["execution_timeout_seconds"]
 
-        # Always surface pending callbacks directly from SQLite (even if tailer exited or MCP restarted)
+        # Surface pending callbacks scoped to this run (or thread only if this is the latest run).
         cbs = [
             c for c in self.ledger.list_callbacks(status="pending", limit=-1)
-            if c["run_id"] == run_id or c["thread_id"] == row["thread_id"]
+            if c["run_id"] == run_id or (is_latest_run and c["thread_id"] == row["thread_id"])
         ]
         if cbs:
             out["pending_callbacks"] = cbs
-            out["status"] = "waiting_for_leader"
+            has_blocking_cb = any(c["tool_name"] not in ASYNC_QUESTION_TOOLS for c in cbs)
+            if row["status"] in ("running", "waiting_for_leader") or has_blocking_cb:
+                out["status"] = "waiting_for_leader"
+            else:
+                out["unanswered_questions"] = [
+                    c["request"] for c in cbs if c["tool_name"] in ASYNC_QUESTION_TOOLS
+                ]
         elif row["status"] == "waiting_for_leader":
             out["pending_callbacks"] = []
 
         rp = row.get("rollout_path") or find_rollout_path(row["thread_id"])
-        parsed = parse_rollout_summary(rp or "", max_turns=3, include_tool_outputs=False)
+        parsed = parse_rollout_summary(
+            rp or "",
+            max_turns=3,
+            include_tool_outputs=False,
+            target_turn_id=row.get("turn_id"),
+        )
         out["plan"] = parsed.get("plan")
-        if out["status"] in ("running", "timeout") and not self._find_active(run_id=run_id) and parsed.get("turns"):
-            last_turn = parsed["turns"][-1]
-            if last_turn.get("status") in ("completed", "aborted"):
-                out["status"] = last_turn["status"]
-                if last_turn.get("final_message"):
-                    out["final_message"] = last_turn["final_message"]
+        matched_turn = self._select_run_turn(row, parsed, is_latest_run)
+
+        if out["status"] in ("running", "timeout") and not self._find_active(run_id=run_id) and matched_turn:
+            if matched_turn.get("status") in ("completed", "failed", "aborted"):
+                out["status"] = matched_turn["status"]
+                if matched_turn.get("final_message"):
+                    out["final_message"] = matched_turn["final_message"]
+                out["error"] = (
+                    None
+                    if out["status"] == "completed"
+                    else (matched_turn.get("error") or matched_turn.get("abort_reason"))
+                )
                 self.ledger.update_run(
                     run_id,
                     status=out["status"],
+                    turn_id=matched_turn.get("turn_id") or row.get("turn_id"),
                     last_message=out["final_message"],
-                    error=None if out["status"] == "completed" else last_turn.get("abort_reason"),
+                    error=out["error"],
                 )
 
-        if out["status"] in ("completed", "aborted"):
-            if rp:
+        if out["status"] in ("completed", "failed", "aborted"):
+            if rp and parsed.get("exists"):
                 out["turns_count"] = parsed.get("turns_count")
-                out["token_usage"] = parsed.get("token_usage")
-                if not out["final_message"] and parsed.get("final_message"):
-                    out["final_message"] = parsed["final_message"]
-                if parsed.get("turns"):
-                    last_turn = parsed["turns"][-1]
-                    out["tool_calls"] = last_turn.get("tool_calls", [])
-                    out["duration_ms"] = last_turn.get("duration_ms")
+                out["thread_token_usage"] = parsed.get("thread_token_usage")
+                if matched_turn:
+                    out["turn_token_usage"] = matched_turn.get("token_usage")
+                    out["token_usage"] = matched_turn.get("token_usage") or parsed.get("thread_token_usage")
+                    if not out["final_message"] and matched_turn.get("final_message"):
+                        out["final_message"] = matched_turn["final_message"]
+                    if not out["error"] and matched_turn.get("error"):
+                        out["error"] = matched_turn["error"]
+                    out["tool_calls"] = matched_turn.get("tool_calls", [])
+                    out["duration_ms"] = matched_turn.get("duration_ms")
+                    if matched_turn.get("user_questions"):
+                        out["user_questions"] = matched_turn["user_questions"]
+                else:
+                    out["token_usage"] = parsed.get("thread_token_usage")
             goal_row = read_thread_goal_db(row["thread_id"])
             if goal_row:
                 out["goal"] = goal_row
@@ -1279,26 +1657,63 @@ class CodexBridgeEngine:
 
         db_meta = read_thread_db_metadata(tid) or {}
         rp = (row or {}).get("rollout_path") or db_meta.get("rollout_path") or find_rollout_path(tid)
-        parsed = parse_rollout_summary(rp or "", max_turns=max_turns, include_tool_outputs=include_tool_outputs)
+        target_turn_id = (row or {}).get("turn_id") if run_id else None
+        parsed = parse_rollout_summary(
+            rp or "",
+            max_turns=max_turns,
+            include_tool_outputs=include_tool_outputs,
+            target_turn_id=target_turn_id,
+        )
         goal_row = read_thread_goal_db(tid)
 
-        return {
+        if run_id and row:
+            latest_for_thread = self.ledger.get_run(thread_id=tid)
+            is_latest_run = bool(latest_for_thread and latest_for_thread["run_id"] == row["run_id"])
+            matched_turn = self._select_run_turn(row, parsed, is_latest_run)
+            status = row.get("status") or (matched_turn.get("status") if matched_turn else "unknown")
+            error = row.get("error") or (matched_turn.get("error") if matched_turn else None)
+            if status == "completed" and error:
+                status = "failed"
+            # Never bleed a later turn's final answer into an earlier historical run_id.
+            final_message = row.get("last_message") or (matched_turn.get("final_message") if matched_turn else None)
+            turn_usage = matched_turn.get("token_usage") if matched_turn else None
+            turns_out = [matched_turn] if matched_turn else []
+            user_questions = matched_turn.get("user_questions", []) if matched_turn else []
+        else:
+            last_turn = parsed["turns"][-1] if parsed.get("turns") else None
+            status = (row or {}).get("status") or (last_turn.get("status") if last_turn else ("completed" if parsed.get("final_message") else "unknown"))
+            error = (row or {}).get("error") or (last_turn.get("error") if last_turn else None)
+            if status == "completed" and error:
+                status = "failed"
+            final_message = (last_turn.get("final_message") if last_turn else None) or (row or {}).get("last_message") or parsed.get("final_message")
+            turn_usage = parsed.get("turn_token_usage")
+            turns_out = parsed.get("turns", [])
+            user_questions = last_turn.get("user_questions", []) if last_turn else []
+
+        out: Dict[str, Any] = {
             "thread_id": tid,
             "run_id": (row or {}).get("run_id"),
+            "turn_id": (row or {}).get("turn_id"),
             "leader_task_id": (row or {}).get("leader_task_id"),
-            "status": (row or {}).get("status") or ("completed" if parsed.get("final_message") else "unknown"),
+            "status": status,
+            "error": error,
             "title": (row or {}).get("title") or db_meta.get("name") or db_meta.get("title"),
             "cwd": (row or {}).get("cwd") or db_meta.get("cwd"),
             "model": db_meta.get("model") or (row or {}).get("model"),
             "effort": db_meta.get("reasoning_effort") or (row or {}).get("effort"),
             "deep_link": thread_deep_link(tid),
-            "final_message": parsed.get("final_message") or (row or {}).get("last_message"),
+            "final_message": final_message,
             "plan": parsed.get("plan"),
             "turns_count": parsed.get("turns_count", 0),
-            "turns": parsed.get("turns", []),
-            "token_usage": parsed.get("token_usage"),
+            "turns": turns_out,
+            "token_usage": turn_usage if (run_id and turn_usage) else parsed.get("thread_token_usage"),
+            "turn_token_usage": turn_usage,
+            "thread_token_usage": parsed.get("thread_token_usage"),
             "goal": goal_row,
         }
+        if user_questions:
+            out["user_questions"] = user_questions
+        return out
 
     def list_threads(
         self,

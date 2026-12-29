@@ -20,6 +20,8 @@ def _out(data: object) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="codex-bridge", description="Control OpenAI Codex as a real-time Executor / Sub-Agent.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -52,6 +54,7 @@ def main() -> int:
     p_run.add_argument("--trust-project", dest="trust_project", action="store_true", default=True, help="Auto-trust cwd in ~/.codex/config.toml (default: true).")
     p_run.add_argument("--no-trust-project", dest="trust_project", action="store_false", help="Do not auto-trust cwd in ~/.codex/config.toml.")
     p_run.add_argument("--timeout", type=float, default=300.0)
+    p_run.add_argument("--execution-timeout", type=float, default=None)
 
     p_send = sub.add_parser("send", help="Send a follow-up prompt to an existing thread.")
     p_send.add_argument("--thread", required=True)
@@ -65,6 +68,7 @@ def main() -> int:
     p_send.add_argument("--no-open", action="store_true")
     p_send.add_argument("--no-wait", action="store_true")
     p_send.add_argument("--timeout", type=float, default=300.0)
+    p_send.add_argument("--execution-timeout", type=float, default=None)
 
     p_res = sub.add_parser("result", help="Read structured result of a thread.")
     p_res.add_argument("--thread", required=True)
@@ -132,6 +136,7 @@ def main() -> int:
                 wait=not args.no_wait,
                 trust_project=args.trust_project,
                 timeout_seconds=args.timeout,
+                execution_timeout_seconds=args.execution_timeout,
             )
         )
     elif args.cmd == "send":
@@ -147,6 +152,7 @@ def main() -> int:
                 open_desktop=False if args.no_open else None,
                 wait=not args.no_wait,
                 timeout_seconds=args.timeout,
+                execution_timeout_seconds=args.execution_timeout,
             )
         )
     elif args.cmd == "result":

@@ -60,7 +60,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                     "default": "desktop_live",
                     "description": "desktop_live streams live in Codex Desktop; headless_rpc runs direct app-server RPC.",
                 },
-                "model": {"type": "string", "description": "Model slug from codex_capabilities (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra)."},
+                "model": {"type": "string", "description": "Model slug from codex_capabilities (e.g. gpt-6.3-astra)."},
                 "effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -116,9 +116,17 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "wait": {
                     "type": "boolean",
                     "default": True,
-                    "description": "If true, wait until turn completes (or asks Leader); if false, return run_id/thread_id immediately for parallel work.",
+                    "description": "If true, wait until turn completes (or asks Leader); if false (recommended for substantive tasks to avoid MCP client 3m timeouts), return run_id/thread_id immediately.",
                 },
-                "timeout_seconds": {"type": "number", "default": 300},
+                "timeout_seconds": {
+                    "type": "number",
+                    "default": 300,
+                    "description": "Synchronous wait timeout when wait=true (does NOT prematurely kill background execution, which defaults to >=3600s).",
+                },
+                "execution_timeout_seconds": {
+                    "type": "number",
+                    "description": "Optional explicit worker execution/monitoring lifetime in seconds (defaults to max(timeout_seconds, 3600)).",
+                },
                 "trust_project": {
                     "type": "boolean",
                     "default": True,
@@ -151,7 +159,15 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "output_schema": {"type": "object"},
                 "open_desktop": {"type": "boolean"},
                 "wait": {"type": "boolean", "default": True},
-                "timeout_seconds": {"type": "number", "default": 300},
+                "timeout_seconds": {
+                    "type": "number",
+                    "default": 300,
+                    "description": "Synchronous wait timeout when wait=true (background execution lifetime defaults to >=3600s).",
+                },
+                "execution_timeout_seconds": {
+                    "type": "number",
+                    "description": "Optional explicit worker execution/monitoring lifetime in seconds (defaults to max(timeout_seconds, 3600)).",
+                },
             },
             "required": ["thread_id", "prompt"],
         },
@@ -210,13 +226,19 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "codex_wait",
-        "description": "Wait for one or more async Codex runs/threads to finish or pause with a waiting_for_leader callback.",
+        "description": "Wait for one or more async Codex runs/threads to finish or immediately wake up when any run has a pending question/approval callback (`waiting_for_leader`). Keep timeout_seconds <=150s for MCP clients with a 3m call limit.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_ids": {"type": "array", "items": {"type": "string"}},
                 "thread_ids": {"type": "array", "items": {"type": "string"}},
-                "timeout_seconds": {"type": "number", "default": 300},
+                "timeout_seconds": {"type": "number", "default": 120},
+                "return_when": {
+                    "type": "string",
+                    "enum": ["all", "any"],
+                    "default": "all",
+                    "description": "'all' waits for all runs to finish (still returning immediately on any waiting_for_leader callback); 'any' returns as soon as any run finishes or asks Leader.",
+                },
             },
         },
     },
@@ -310,16 +332,20 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "codex_reply_callback",
-        "description": "Reply to a pending `ask_leader` dynamic tool call or approval callback, unblocking the paused Codex Executor turn.",
+        "description": "Reply to a pending `ask_leader`, `request_user_input_async`, `requestUserInput`, or approval callback, delivering the Leader's answer back to Codex.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "callback_id": {"type": "string"},
                 "answer": {"type": "string", "description": "Leader's decision/answer to return to Codex."},
+                "answers": {
+                    "type": "object",
+                    "description": "Optional structured mapping of question_id -> answer string/list for multi-question requestUserInput prompts.",
+                },
                 "success": {"type": "boolean", "default": True},
                 "decision": {"type": "string", "enum": ["accept", "acceptForSession", "decline", "cancel"], "description": "Optional explicit approval decision (e.g. 'accept' or 'decline')."},
-                "wait": {"type": "boolean", "default": True, "description": "Wait for the resumed turn to finish or ask again."},
-                "timeout_seconds": {"type": "number", "default": 180},
+                "wait": {"type": "boolean", "default": True, "description": "Wait for the resumed turn to finish or ask again (prefer false on long tasks)."},
+                "timeout_seconds": {"type": "number", "default": 120},
             },
             "required": ["callback_id", "answer"],
         },
@@ -361,6 +387,11 @@ class MCPServer:
                 open_desktop=args.get("open_desktop"),
                 wait=bool(args.get("wait", True)),
                 timeout_seconds=float(args.get("timeout_seconds", 300)),
+                execution_timeout_seconds=(
+                    float(args["execution_timeout_seconds"])
+                    if args.get("execution_timeout_seconds") is not None
+                    else None
+                ),
                 trust_project=bool(args.get("trust_project", True)),
                 developer_instructions=args.get("developer_instructions"),
             )
@@ -380,6 +411,11 @@ class MCPServer:
                 open_desktop=args.get("open_desktop"),
                 wait=bool(args.get("wait", True)),
                 timeout_seconds=float(args.get("timeout_seconds", 300)),
+                execution_timeout_seconds=(
+                    float(args["execution_timeout_seconds"])
+                    if args.get("execution_timeout_seconds") is not None
+                    else None
+                ),
             )
         if name == "codex_goal":
             return e.manage_goal(
@@ -408,7 +444,8 @@ class MCPServer:
             return e.wait(
                 run_ids=args.get("run_ids"),
                 thread_ids=args.get("thread_ids"),
-                timeout_seconds=float(args.get("timeout_seconds", 300)),
+                timeout_seconds=float(args.get("timeout_seconds", 120)),
+                return_when=str(args.get("return_when", "all")),
             )
         if name == "codex_get_result":
             return e.get_result(
@@ -461,10 +498,11 @@ class MCPServer:
             return e.reply_callback(
                 callback_id=args["callback_id"],
                 answer=args["answer"],
+                answers=args.get("answers"),
                 success=bool(args.get("success", True)),
                 decision=args.get("decision"),
                 wait=bool(args.get("wait", True)),
-                timeout_seconds=float(args.get("timeout_seconds", 180)),
+                timeout_seconds=float(args.get("timeout_seconds", 120)),
             )
         raise ValueError(f"Unknown tool: {name}")
 
@@ -561,6 +599,10 @@ class MCPServer:
 
 
 def main() -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     server = MCPServer()
     server.serve_stdio()
     return 0

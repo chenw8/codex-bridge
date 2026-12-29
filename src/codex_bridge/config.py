@@ -44,6 +44,22 @@ def get_daemon_socket_path() -> Path:
     return get_codex_home() / "app-server-control" / "app-server-control.sock"
 
 
+def _resolve_windows_native_codex(cmd_path: str) -> Optional[str]:
+    """Resolve an npm codex.CMD/.bat shim on Windows to its native codex.exe binary."""
+    p = Path(cmd_path)
+    if p.suffix.lower() not in (".cmd", ".bat", ".ps1"):
+        return None
+    npm_pkg = p.parent / "node_modules" / "@openai" / "codex"
+    if npm_pkg.is_dir():
+        for exe in npm_pkg.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"):
+            if exe.is_file():
+                return str(exe)
+        for exe in npm_pkg.glob("vendor/*/bin/codex.exe"):
+            if exe.is_file():
+                return str(exe)
+    return None
+
+
 def find_codex_bin() -> str:
     env_bin = os.environ.get("CODEX_BIN")
     if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
@@ -51,6 +67,10 @@ def find_codex_bin() -> str:
 
     found = shutil.which("codex")
     if found:
+        if platform.system() == "Windows":
+            native = _resolve_windows_native_codex(found)
+            if native:
+                return native
         return found
 
     candidates = [
@@ -59,6 +79,15 @@ def find_codex_bin() -> str:
         Path("/usr/local/bin/codex"),
         Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
     ]
+    if platform.system() == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            codex_bins = sorted(
+                Path(local_app).glob("OpenAI/Codex/bin/*/codex.exe"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            candidates = list(codex_bins) + candidates
     for cand in candidates:
         if cand.is_file() and os.access(str(cand), os.X_OK):
             return str(cand)
@@ -70,7 +99,7 @@ def thread_deep_link(thread_id: str) -> str:
 
 
 def open_deep_link(url: str) -> bool:
-    """Open a codex:// deep link on macOS (or xdg-open on Linux)."""
+    """Open a codex:// deep link on macOS, Windows, or Linux."""
     system = platform.system()
     try:
         if system == "Darwin":
@@ -79,6 +108,9 @@ def open_deep_link(url: str) -> bool:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            return True
+        if system == "Windows" and hasattr(os, "startfile"):
+            os.startfile(url)  # type: ignore[attr-defined]
             return True
         if system == "Linux" and shutil.which("xdg-open"):
             subprocess.Popen(
@@ -102,34 +134,60 @@ def fast_stdio_cmd(extra_config: Optional[List[str]] = None) -> List[str]:
     return cmd
 
 
+def _find_git_root(path: Path) -> Optional[Path]:
+    """Return the nearest ancestor directory containing `.git`, or None."""
+    for candidate in (path, *path.parents):
+        try:
+            if (candidate / ".git").exists():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def is_project_trusted(cwd: str, config_path: Optional[Path] = None) -> bool:
-    """Return True if `cwd` (or any parent directory) has trust_level = 'trusted' in Codex config.toml."""
+    """Return True if `cwd` (or its enclosing git root) has trust_level = 'trusted' in Codex config.toml."""
     cfg = config_path or (get_codex_home() / "config.toml")
     if not cfg.is_file():
         return False
     try:
-        target = Path(os.path.abspath(os.path.expanduser(cwd)))
+        target = Path(os.path.normcase(os.path.abspath(os.path.expanduser(cwd))))
         text = cfg.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return False
 
     current_project: Optional[Path] = None
-    header_re = re.compile(r'^\s*\[projects\."((?:[^"\\]|\\.)+)"\]\s*$')
+    header_dq_re = re.compile(r'^\s*\[projects\."((?:[^"\\]|\\.)+)"\]\s*$')
+    header_sq_re = re.compile(r"^\s*\[projects\.'([^']+)'\]\s*$")
     any_header_re = re.compile(r"^\s*\[.+\]\s*$")
     trust_re = re.compile(r'^\s*trust_level\s*=\s*"([^"]+)"')
+    project_trust: dict[Path, str] = {}
 
     for line in text.splitlines():
-        m = header_re.match(line)
+        m = header_dq_re.match(line)
         if m:
             raw_path = m.group(1).replace('\\"', '"').replace("\\\\", "\\")
-            current_project = Path(os.path.abspath(os.path.expanduser(raw_path)))
+            current_project = Path(os.path.normcase(os.path.abspath(os.path.expanduser(raw_path))))
+            continue
+        m_sq = header_sq_re.match(line)
+        if m_sq:
+            current_project = Path(os.path.normcase(os.path.abspath(os.path.expanduser(m_sq.group(1)))))
             continue
         if any_header_re.match(line):
             current_project = None
             continue
         if current_project is not None:
             tm = trust_re.match(line)
-            if tm and tm.group(1) == "trusted":
-                if target == current_project or current_project in target.parents:
-                    return True
+            if tm:
+                project_trust[current_project] = tm.group(1)
+
+    if target in project_trust:
+        return project_trust[target] == "trusted"
+
+    git_root = _find_git_root(target)
+    if git_root is not None:
+        norm_git_root = Path(os.path.normcase(str(git_root)))
+        if norm_git_root in project_trust:
+            return project_trust[norm_git_root] == "trusted"
+
     return False

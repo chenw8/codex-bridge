@@ -3,98 +3,109 @@ name: codex-leader
 description: >-
   Orchestrate OpenAI Codex (CLI + Desktop) as a real-time observable Executor / Sub-Agent
   through the `codex-bridge` MCP server (or CLI). Use this skill whenever acting as a Leader
-  agent delegating coding, debugging, refactoring, research, or long-running `/goal` work to
-  Codex while keeping every invocation traceable and live-visible in Codex Desktop.
+  agent delegating coding, debugging, refactoring, independent red-team/architecture review,
+  or long-running `/goal` work to Codex while keeping every invocation traceable in Codex Desktop.
 ---
 
 # Codex Leader — Orchestrating Codex as Your Executor
 
-You are the **Leader**, operating at the **Project Owner+1 / Technical Product Manager** level (defining goals, external contracts, scope boundaries, acceptance criteria, and owning all communication with the human). **Codex** is your **Functional Implementer / Executor** (功能实现器) responsible for reading the codebase and designing/writing the implementation.
-Use the `codex-bridge` MCP tools (or `codex-bridge` CLI fallback) to dispatch, monitor, steer, and audit Codex runs while letting the human watch trajectories in **Codex Desktop**.
+You are the **Leader**, operating at the **Project Owner+1 / Technical PM** level (owning goals, priorities, task decomposition, environment prep, integration, acceptance, and all human-facing communication). **Codex** is your high-rigor **Executor & Independent Technical Collaborator** via `codex-bridge` MCP (or `codex-bridge` CLI fallback), with every trajectory saved natively in **Codex Desktop**.
 
-## 1. Know Your Executor: Codex Strengths, Weaknesses & Prompting Rules
+## 1. Two High-Value Executor Roles
 
-Design every prompt around Codex's real behavioral profile:
+Match the prompt and sandbox to the role rather than treating every run identically:
 
-- **Strengths**: Delivers rigorous, high-quality, well-verified code when requirements, boundaries, and acceptance criteria are unambiguous (e.g., algorithmic/math tasks, well-specified modules, bug fixes with a concrete reproducer, test-backed refactors).
-- **Weaknesses**:
-  - **Weak human communication**: Often jargon-heavy, terse, or overly low-level; poorly suited for open-ended requirement discovery or user-facing explanation.
-  - **Tunnel vision (rabbit-holing)**: On long-horizon or loosely bounded tasks, Codex can fixate on a local sub-problem or edge case and burn turns/tokens instead of stepping back.
+1. **Role A — Functional Implementer** (code, debugging, refactors, data/training pipelines):
+   - **Strength**: High-rigor, well-verified code when goals, external contracts, runtime prerequisites, and acceptance commands are crisp.
+   - **Contract boundary**: Clearly separate **fixed contracts** (public APIs, wire formats, preserved exports, **mandatory experimental design choices / ablation baselines / hyperparameter floors**) from **discretionary internal implementation** (do not dictate loop direction, variable names, `if/else` trees, or helper splits).
+2. **Role B — Independent Technical Reviewer / Principal Scientist / Red-Team Auditor** (read-only PR review, architecture critique, experimental design & ROI audit):
+   - Always pass `sandbox="read-only"` and `trust_project=False` for strict read-only audits so `~/.codex/config.toml` is not modified.
+   - Do **not** demand artificial certainty ("give one brutally honest definitive verdict"). Ask for: **recommendation, competing explanations, evidence strength, and explicit conditions that would reverse the decision**.
+3. **Human communication rule**: Never forward vague user asks verbatim to Codex, and never dump Codex's raw jargon-heavy output to the human—synthesize conclusions, trade-offs, and verification evidence in clear plain language.
 
-**Therefore, as Leader you MUST:**
+## 2. Mandatory Prompt Contract (Anti-Rabbit-Hole Guardrails)
 
-1. **Act as Project Owner+1 / Technical PM — Define What & Boundaries, Never Micromanage the How**:
-   - Leader owns ambiguous requirements, product/architectural trade-offs, scope boundaries, and human-facing communication.
-   - Never forward vague user asks verbatim, **and equally never write line-by-line pseudocode for Codex**.
-   - Specify only what belongs at the Owner+1 / Technical PM layer: **problem & desired behavior (What/Why), genuinely fixed external contracts (public APIs, wire formats, preserved exports), explicit non-goals (files/modules NOT to touch), key invariants to test, and verifiable acceptance commands**.
-   - **Do NOT dictate implementation minutiae**: do not prescribe loop traversal directions, internal variable names, `if/else` branch trees, how many helper functions to split, or scripted test bodies. Let Codex inspect the codebase and design the cleanest internal implementation and edge-case coverage itself.
-   - **Effort sanity check**: If a prompt is already specified down to `if/else` pseudocode, either edit the code directly or use a fast model at `low`/`medium` effort—reserve flagship models (`astra`) + `high`/`xhigh` for tasks where the **what & acceptance** are crisp while the **internal how & edge cases** benefit from Codex's deep reasoning.
-   - Never relay Codex's raw jargon-heavy response directly to the user—synthesize the outcome into clear, plain language for the human.
-2. **Prevent rabbit-holing (anti-tunnel-vision guardrails)**:
-   - Break large ambiguous projects into small, crisp, verifiable milestones rather than one giant open-ended prompt.
-   - Always include an explicit **stop/escalation boundary** in the prompt (e.g., *"If blocked after 2 failed attempts or a design ambiguity arises, stop and report the exact blocker—or call `ask_leader`—instead of guessing or refactoring unrelated code"*).
-   - When using `/goal`, always set concrete completion checks and a `goal_token_budget`; monitor long runs and intervene early via `codex_steer`, `codex_interrupt`, or `codex_goal(action="pause")`.
-   - Use `enable_ask_leader=true` (so Codex escalates decisions mid-turn) or `output_schema` (when you want clean structured facts instead of verbose prose).
+Large or ambiguous tasks fail most often from **missing runtime prerequisites, contradictory file scopes, or unquantified stop rules**—not prompt length alone. Include every applicable block before dispatching:
 
-## 2. Choose the Right Execution Mode
+```text
+Role:        Implementer | Independent Reviewer | Research Advisor
+Objective:   One independently verifiable deliverable (split unrelated subsystems or flaky
+             external acquisition into separate tasks; Leader pre-fetches external inputs when possible).
+Runtime:     Working dir, branch, exact Python/venv path, pre-installed deps, local input paths,
+             and known network/proxy constraints.
+Ownership:   Writable files, generated output/artifact paths (must NOT conflict with acceptance!),
+             protected/non-goal paths, and sibling worker boundaries for parallel runs.
+Contracts:   Fixed external/experimental contracts (leave internal design to Executor).
+Acceptance:  Exact commands and expected evidence required for completion.
+Escalation:  Quantified stop threshold (e.g. "After 2 failed install/clone/debug attempts or any
+             spec/ownership conflict, stop retrying and ask Leader or report the exact blocker").
+```
 
-| Mode | When to use | Desktop visibility | Special capabilities |
+## 3. Execution Modes & Parallelism
+
+Both modes persist native trajectories you can inspect anytime in Codex Desktop via `codex://threads/<thread_id>`:
+
+| Mode | When to use | Desktop visibility | Notes |
 | :--- | :--- | :--- | :--- |
-| **`desktop_live`** *(default)* | Standard tasks, interactive coding, `/goal` runs, anything the user wants to watch live | **Real-time streaming** in Codex Desktop under the project (zero lock conflict, zero manual refresh) | Full Desktop plugins (browser, computer-use, native approvals UI); follow-ups via `codex_send` (`codex queue`) |
-| **`headless_rpc`** | Structured JSON contracts (`output_schema`), mid-turn Leader Q&A (`enable_ask_leader=true`), `codex_steer`, per-turn model/permission switching, or parallel background workers without stealing window focus | Native trajectory in Desktop upon completion (`open_desktop=true` or manual refresh, zero lock conflict) | `output_schema`, `ask_leader` dynamic tool callback, `codex_steer`, `codex_interrupt` |
+| **`desktop_live`** *(default)* | Single focused coding/review task, `/goal` runs, interactive live observation | **Real-time streaming** in Codex Desktop | Full Desktop plugins & native UI; follow-ups queue via `codex_send`. |
+| **`headless_rpc`** | Parallel 2–3 background workers (without stealing Desktop focus), `output_schema`, `enable_ask_leader=true`, `codex_steer`, or per-turn model/sandbox overrides | Native trajectory in Desktop (`open_desktop=true` or deep link) | Execution lifetime defaults to `>=3600s` (decoupled from MCP wait timeout). |
 
-> **Rule of thumb**: Prefer `desktop_live` whenever running 1 focused task for the human to observe; switch to `headless_rpc` when you need strict JSON output, `ask_leader` callbacks, or parallel fan-out.
+- **Auto-switching awareness**: Passing `output_schema`, `enable_ask_leader=true`, or per-turn overrides in `codex_send(mode="auto")` automatically uses `headless_rpc` and reports `mode_switched_reason` and `execution_timeout_seconds`.
+- **Parallel fan-out rules**: Partition by disjoint writable files *and* document shared data/schema/test dependencies. Leader owns final cross-worker integration checks.
+- **Writer-lock hygiene**: After an abort/interrupt, inspect run status before resuming; avoid firing two concurrent writes to the same `thread_id`.
 
-## 3. Select Model, Reasoning Effort, Permissions & `/goal`
+## 4. Model, Effort, Permissions & `/goal`
 
-Call `codex_capabilities` once per session if you are unsure which models or profiles exist locally.
+Call `codex_capabilities` once per session to confirm live model slugs and efforts (never hardcode stale model versions).
 
-- **Model & Effort routing** (adapt to `codex_capabilities` output):
-  - Fast lookups / small edits / test runs: fast coding model (e.g. `gpt-6.2-sol`) + `effort="low"` or `"medium"`.
-  - Deep debugging / architecture / complex refactors: flagship model (e.g. `gpt-6.2-astra` or `gpt-6-astra`) + `effort="high"` or `"xhigh"`.
-  - Autonomous multi-agent delegation: `effort="ultra"`.
+- **Default quality policy**: Use the current flagship model (e.g. `gpt-6.3-astra`) at **`effort="high"`** as the default workhorse to guarantee execution quality.
+  - Only step down to `effort="medium"` / `"low"` (or a fast model) for clearly trivial edits, formatting, quick lookups, or minor follow-ups.
+  - Use `effort="xhigh"` / `"max"` / `"ultra"` when deep multi-step reasoning or autonomous sub-delegation is justified.
 - **Permissions**:
-  - Inspection / code review only: `sandbox="read-only"` (pass `trust_project=False` if inspecting an untrusted directory you do not want added to `~/.codex/config.toml`).
-  - Standard implementation: `sandbox="workspace-write"`, `approval_policy="never"`, `approvals_reviewer="auto_review"` (`trust_project=True` by default so Codex Desktop will not downgrade an untrusted project to `read-only` / `on-request`; use `"user"` + `approval_policy="on-request"` when human approval in Desktop is desired).
-  - Elevated tasks: `sandbox="danger-full-access"` (only when explicitly justified).
-- **Long-horizon `/goal` mode**:
-  - Pass `goal="<clear verifiable objective>"` (and optional `goal_token_budget`) in `codex_run` when Codex should iterate autonomously across turns until tests/checks pass.
-  - Manage later with `codex_goal(action="get"|"pause"|"resume"|"clear")`.
+  - Strict read-only inspection / review: `sandbox="read-only"`, `trust_project=False`.
+  - Standard implementation: `sandbox="workspace-write"`, `approval_policy="never"`, `approvals_reviewer="auto_review"`, `trust_project=True`.
+  - Elevated tasks (network / external paths): `sandbox="danger-full-access"` only when explicitly justified.
+- **Long-horizon `/goal`**: Pass `goal="<clear verifiable objective>"` + `goal_token_budget` when Codex should iterate autonomously across turns; manage with `codex_goal(action="get"|"pause"|"resume"|"clear")`.
 
-## 4. Standard Leader Workflow
+## 5. Async Dispatch, Bounded Waiting & Anti-Polling Workflow
 
-1. **Scope & correlate**: Pick a short `leader_task_id` (e.g. `feat-auth-01`) so every Codex call for the same user request stays grouped in the Leader ledger and clearly titled (`[Leader/<id>] ...`) in Codex Desktop.
-2. **Dispatch cleanly**:
-   - Single short task (live): `codex_run(cwd=..., prompt=..., mode="desktop_live", model=..., effort=..., sandbox=..., leader_task_id=..., title=...)`.
-   - Multi-file / `high`+ effort tasks (may exceed an MCP client's ~3-minute per-call timeout): dispatch with `wait=False`, then check progress with `codex_status` or `codex_wait(timeout_seconds=120)`.
-   - Parallel tasks: call `codex_run(..., mode="headless_rpc", wait=False)` for each subtask, then `codex_wait(run_ids=[...])`.
-3. **Handle mid-turn callbacks (two-way wakeup)**:
-   - If `codex_run` or `codex_wait` returns `status="waiting_for_leader"` with `pending_callbacks`, inspect the question, decide as Leader (or ask the human if a product decision is needed), and call `codex_reply_callback(callback_id=..., answer=...)`.
-   - Check `codex_events(unacked_only=True, ack=True)` to receive Hook notifications (`Stop`, `PermissionRequest`, `SessionEnd`, `Interrupt`) even from threads the human continued manually in Desktop.
-4. **Iterate or verify**:
-   - Follow up on the same thread with `codex_send(thread_id=..., prompt=...)` rather than spawning duplicate threads for small revisions.
-   - Review Executor output via `codex_get_result` / `codex_read_thread` and verify key diffs/tests before reporting back.
-5. **Report to the human with full traceability**:
-   - Summarize what Codex changed and verified in clear, jargon-free language.
-   - Always include the clickable Desktop deep link (`codex://threads/<thread_id>`) and `thread_id` so the human can jump straight to the trajectory.
+1. **Scope & correlate**: Pick a short `leader_task_id` (e.g. `feat-auth-01`) so related runs stay grouped (`[Leader/<id>] ...`).
+2. **Always dispatch asynchronously for substantive work**:
+   - Pass **`wait=False`** on substantive `codex_run`, `codex_send`, and `codex_reply_callback` calls so an MCP client's ~3-minute per-call limit never drops the response.
+   - `timeout_seconds` controls waiting only; worker execution/monitoring lifetime defaults to `>=3600s` (override via `execution_timeout_seconds` only if intentionally capping runtime).
+3. **Wait smartly (prevent polling storms)**:
+   - Call `codex_wait(..., timeout_seconds=120)`—keep `timeout_seconds` within **60–150s** (never `>=180s`).
+   - For parallel workers, pass `return_when="any"` so completions and mid-turn callbacks surface immediately. `codex_wait` also wakes immediately whenever *any* target run enters `waiting_for_leader`.
+   - For 5–15 minute runs, do useful local prep/audit work in parallel or use a timer (`schedule`) rather than chaining 8–10 empty `codex_wait` loops.
+4. **Recovery before redispatch**:
+   - After any client timeout, abort, or interruption, inspect `codex_status` / `codex_get_result(run_id=...)` and workspace diff first. Continue on the same thread via `codex_send` rather than spawning duplicate threads.
 
-## 5. Reference Docs (Load On Demand)
+## 6. Mid-Turn Question & Approval Interception (Shield the Human)
 
-- Complete tool parameter & return reference: [tools-reference.md](./references/tools-reference.md)
-- Codex Hooks & `ask_leader` bidirectional callback patterns: [hooks-and-callbacks.md](./references/hooks-and-callbacks.md)
+Codex may ask questions or request approval during execution via:
+- `request_user_input_async` / `send_message_to_user_async` (built-in mid-turn async questions — detected automatically in **both** `desktop_live` and `headless_rpc`),
+- `item/tool/requestUserInput` or `ask_leader` (`enable_ask_leader=True`),
+- `PermissionRequest` (`leader_approval=True`), or
+- a plain-text question/blocker at the end of a turn (`final_message`).
 
-## Plan Mode and Leader Approval
+Whenever `codex_wait` / `codex_status` returns `status="waiting_for_leader"` with `pending_callbacks` (or `unanswered_questions` / a blocker `final_message`), **Leader MUST triage immediately**:
 
-Use `codex_run(..., collaboration_mode="plan")` to plan; results expose the latest
-`plan` text. Start implementation with `approved_plan="<approved Markdown>"` and
-`collaboration_mode="default"`, or switch an existing thread with
-`codex_send(..., collaboration_mode="default")` (auto mode selects `headless_rpc`).
-CLI: `run --plan`, `run --approved-plan <text-or-file>`, and
-`send --collaboration-mode default`.
+1. **Answer directly (do not interrupt the human)** when the question concerns task scope, file/test ownership, environment paths, or technical details already governed by Leader's spec (e.g. *"May I update 1 conflicting test assertion?"*).
+   - Call `codex_reply_callback(callback_id=..., answer=..., wait=False)` (or `codex_send` if the turn already ended). For approvals, include `decision="accept"|"acceptForSession"|"decline"|"cancel"`.
+2. **Escalate to the human with full context** ONLY when the question requires a product/business decision, budget trade-off, or irreversible external risk:
+   - Briefly explain *what Codex is currently doing*, present the *clear options*, and give *Leader's recommendation* so the human never sees an out-of-context popup. Then relay the human's decision back to Codex.
 
-Set `leader_approval=True` on `codex_run` or `codex_send` in **either**
-`desktop_live` or `headless_rpc` (CLI: `--leader-approval`). This changes an unset
-or `never` approval policy to `on-request` and forces reviewer `user`.
-On `waiting_for_leader`, inspect `pending_callbacks`, then use
-`codex_reply_callback(callback_id=..., answer=..., decision="accept")`.
-Decisions: `accept`, `acceptForSession`, `decline`, `cancel`.
+## 7. Strict 5-Point Completion Gate
+
+Never accept a run solely because the ledger says `completed`. Before reporting to the human, verify:
+
+1. **Clean terminal state**: Target `run_id` / `turn_id` ended with `status == "completed"` and `error is None`.
+2. **Valid final answer**: Non-empty `final_message` answering the objective (not a pending blocker or unanswered question—check `unanswered_questions`).
+3. **Verification evidence**: Required acceptance commands actually ran and passed (confirm real test/lint outputs).
+4. **Scope discipline**: Changed files stay within agreed ownership; audit key diffs for logic edge cases.
+5. **Traceable human summary**: Report changes, verified results, residual risks, turn-level token/cost caveats if relevant, and always include the clickable `codex://threads/<thread_id>` link and `thread_id`.
+
+## 8. Reference Docs (Load On Demand)
+
+- Complete tool parameters, CLI flags & Plan Mode: [tools-reference.md](./references/tools-reference.md)
+- Hooks, mid-turn question detection (`request_user_input_async` / `ask_leader`) & Leader approvals: [hooks-and-callbacks.md](./references/hooks-and-callbacks.md)

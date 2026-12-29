@@ -1,13 +1,14 @@
 """SQLite traceability ledger for Leader -> Codex runs, Hook events, and dynamicTool callbacks."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from .config import get_ledger_db_path
 
@@ -19,11 +20,16 @@ class BridgeLedger:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(str(self.db_path), timeout=15.0)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA journal_mode=WAL;")
-        return con
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA journal_mode=WAL;")
+            with con:
+                yield con
+        finally:
+            con.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as con:
@@ -87,9 +93,12 @@ class BridgeLedger:
 
             # Serialize migration across processes, including simultaneous Hook startup.
             con.execute("BEGIN IMMEDIATE")
-            columns = {row[1] for row in con.execute("PRAGMA table_info(callbacks)")}
-            if "decision" not in columns:
+            cb_columns = {row[1] for row in con.execute("PRAGMA table_info(callbacks)")}
+            if "decision" not in cb_columns:
                 con.execute("ALTER TABLE callbacks ADD COLUMN decision TEXT")
+            run_columns = {row[1] for row in con.execute("PRAGMA table_info(runs)")}
+            if "turn_id" not in run_columns:
+                con.execute("ALTER TABLE runs ADD COLUMN turn_id TEXT")
 
     def create_run(
         self,
@@ -109,6 +118,7 @@ class BridgeLedger:
         deep_link: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
         run_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> str:
         rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
         now = time.time()
@@ -116,14 +126,15 @@ class BridgeLedger:
             con.execute(
                 """
                 INSERT INTO runs (
-                    run_id, thread_id, leader_task_id, mode, cwd, title, model, effort,
+                    run_id, thread_id, turn_id, leader_task_id, mode, cwd, title, model, effort,
                     sandbox, approval_policy, approvals_reviewer, goal_objective, status,
                     rollout_path, deep_link, meta_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
                     thread_id,
+                    turn_id,
                     leader_task_id,
                     mode,
                     cwd,
@@ -149,6 +160,7 @@ class BridgeLedger:
             return
         allowed = {
             "status",
+            "turn_id",
             "title",
             "model",
             "effort",
@@ -178,7 +190,7 @@ class BridgeLedger:
                 row = con.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             elif thread_id:
                 row = con.execute(
-                    "SELECT * FROM runs WHERE thread_id=? ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT * FROM runs WHERE thread_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     (thread_id,),
                 ).fetchone()
             else:

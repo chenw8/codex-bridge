@@ -81,11 +81,80 @@ def find_rollout_path(thread_id: str) -> Optional[str]:
     return None
 
 
+def extract_error_message(error_obj: Any) -> Optional[str]:
+    """Extract a clean human-readable error string from a rollout/RPC error payload."""
+    if error_obj is None:
+        return None
+    if isinstance(error_obj, str):
+        return error_obj.strip() or None
+    if isinstance(error_obj, dict):
+        msg = error_obj.get("message") or error_obj.get("error") or error_obj.get("reason")
+        if msg:
+            return str(msg).strip() or None
+        if error_obj:
+            return json.dumps(error_obj, ensure_ascii=False)
+        return None
+    return str(error_obj).strip() or None
+
+
+def normalize_token_usage(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a normalized token-usage dict including explicit uncached_input_tokens."""
+    if not isinstance(raw, dict):
+        return None
+    out = dict(raw)
+    if "input_tokens" in out:
+        try:
+            inp = int(out.get("input_tokens") or 0)
+            cached = int(out.get("cached_input_tokens") or 0)
+            out["uncached_input_tokens"] = max(0, inp - cached)
+        except Exception:
+            pass
+    return out
+
+
+def extract_async_question_item(item: Any) -> Optional[Dict[str, Any]]:
+    """
+    Detect mid-turn Codex async user-input / attention messages
+    (`request_user_input_async`, `send_message_to_user_async`) from either
+    rollout `AgentMessage` items or app-server `agentMessage` items.
+    """
+    if not isinstance(item, dict):
+        return None
+    itype = item.get("type")
+    if itype not in ("AgentMessage", "agentMessage"):
+        return None
+    questions = item.get("questions")
+    delivery = item.get("delivery")
+    has_questions = isinstance(questions, list) and len(questions) > 0
+    if not has_questions and delivery != "async":
+        return None
+
+    text = ""
+    if isinstance(item.get("text"), str):
+        text = item["text"].strip()
+    elif isinstance(item.get("content"), list):
+        parts = [
+            str(c.get("text", ""))
+            for c in item["content"]
+            if isinstance(c, dict) and c.get("text")
+        ]
+        text = "\n".join(parts).strip()
+
+    return {
+        "item_id": item.get("id"),
+        "tool_name": "request_user_input_async" if has_questions else "send_message_to_user_async",
+        "delivery": delivery or "async",
+        "text": text,
+        "questions": questions if has_questions else [],
+    }
+
+
 def parse_rollout_summary(
     rollout_path: str,
     max_turns: int = 20,
     include_tool_outputs: bool = False,
     max_output_chars: int = 800,
+    target_turn_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Parse a Codex rollout JSONL file into a clean, Leader-friendly trajectory summary."""
     turns: List[Dict[str, Any]] = []
@@ -100,8 +169,11 @@ def parse_rollout_summary(
             "exists": False,
             "plan": None,
             "turns": [],
+            "target_turn": None,
             "final_message": None,
             "token_usage": None,
+            "thread_token_usage": None,
+            "turn_token_usage": None,
             "settings": None,
         }
 
@@ -113,9 +185,12 @@ def parse_rollout_summary(
                 "status": "in_progress",
                 "user_messages": [],
                 "agent_messages": [],
+                "user_questions": [],
                 "tool_calls": [],
                 "final_message": None,
+                "error": None,
                 "duration_ms": None,
+                "token_usage": None,
             }
             turns_by_id[tid] = t
             turns.append(t)
@@ -151,7 +226,11 @@ def parse_rollout_summary(
                     latest_plan = value
 
             if ev_type == "token_usage_record":
-                last_token_usage = p.get("thread_token_usage") or p.get("usage")
+                last_token_usage = normalize_token_usage(p.get("thread_token_usage") or p.get("usage"))
+                turn_tid = p.get("turn_id")
+                turn_u = normalize_token_usage(p.get("turn_token_usage"))
+                if turn_tid and turn_u:
+                    get_or_create_turn(turn_tid)["token_usage"] = turn_u
                 continue
 
             if ev_type != "event_msg":
@@ -178,7 +257,17 @@ def parse_rollout_summary(
                 elif itype == "AgentMessage":
                     texts = [c.get("text", "") for c in item.get("content", []) if isinstance(c, dict) and c.get("text")]
                     text = "\n".join(texts).strip()
-                    if text:
+                    q_info = extract_async_question_item(item)
+                    if q_info:
+                        turn["user_questions"].append(q_info)
+                        if text:
+                            turn["agent_messages"].append({
+                                "phase": item.get("phase"),
+                                "delivery": q_info["delivery"],
+                                "questions": q_info["questions"],
+                                "text": text,
+                            })
+                    elif text:
                         turn["agent_messages"].append({"phase": item.get("phase"), "text": text})
                         if item.get("phase") == "final_answer":
                             turn["final_message"] = text
@@ -203,7 +292,12 @@ def parse_rollout_summary(
             elif pt == "task_complete":
                 tid = p.get("turn_id") or "unknown"
                 turn = get_or_create_turn(tid)
-                turn["status"] = "completed"
+                err_msg = extract_error_message(p.get("error"))
+                if err_msg:
+                    turn["status"] = "failed"
+                    turn["error"] = err_msg
+                else:
+                    turn["status"] = "completed"
                 turn["duration_ms"] = p.get("duration_ms")
                 if p.get("last_agent_message"):
                     turn["final_message"] = p["last_agent_message"]
@@ -213,16 +307,22 @@ def parse_rollout_summary(
                 turn = get_or_create_turn(tid)
                 turn["status"] = "aborted"
                 turn["abort_reason"] = p.get("reason")
+                turn["error"] = extract_error_message(p.get("error")) or p.get("reason")
                 turn["duration_ms"] = p.get("duration_ms")
 
     trimmed_turns = turns[-max_turns:] if max_turns > 0 else turns
+    target_turn = turns_by_id.get(target_turn_id) if target_turn_id else None
+    latest_turn_usage = turns[-1]["token_usage"] if turns else None
     return {
         "exists": True,
         "plan": latest_plan,
         "turns_count": len(turns),
         "turns": trimmed_turns,
+        "target_turn": target_turn,
         "final_message": last_agent_message,
         "token_usage": last_token_usage,
+        "thread_token_usage": last_token_usage,
+        "turn_token_usage": latest_turn_usage,
         "settings": last_settings,
     }
 
@@ -279,6 +379,8 @@ def tail_rollout_for_completion(
                     if pt == "task_started":
                         saw_start = True
                     elif pt == "task_complete":
+                        if extract_error_message(p.get("error")):
+                            return "failed", p, pos
                         return "completed", p, pos
                     elif pt == "turn_aborted":
                         if ignore_aborted_before_started and not saw_start:

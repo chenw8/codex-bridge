@@ -31,6 +31,7 @@ def mcp_entry() -> Dict[str, Any]:
     return {
         "command": PYTHON_BIN,
         "args": [MCP_SCRIPT],
+        "env": {"PYTHONUTF8": "1"},
     }
 
 
@@ -54,8 +55,12 @@ def _install_skill(dest_dir: Path, copy: bool = False) -> str:
     if copy:
         shutil.copytree(SKILL_SRC, dest_dir)
         return f"copied skill -> {dest_dir}"
-    os.symlink(str(SKILL_SRC), str(dest_dir))
-    return f"linked skill -> {dest_dir} => {SKILL_SRC}"
+    try:
+        os.symlink(str(SKILL_SRC), str(dest_dir))
+        return f"linked skill -> {dest_dir} => {SKILL_SRC}"
+    except OSError:
+        shutil.copytree(SKILL_SRC, dest_dir)
+        return f"copied skill (symlink unavailable) -> {dest_dir}"
 
 
 def install_antigravity(copy_skill: bool = False) -> List[str]:
@@ -111,7 +116,10 @@ def install_gemini_cli(copy_skill: bool = False) -> List[str]:
 
 
 def build_codex_hooks_config() -> Dict[str, Any]:
-    cmd = f'{PYTHON_BIN} "{HOOK_SCRIPT}"'
+    py_bin = PYTHON_BIN.replace("\\", "/") if os.name == "nt" else PYTHON_BIN
+    hook_script = HOOK_SCRIPT.replace("\\", "/") if os.name == "nt" else HOOK_SCRIPT
+    py_part = f'"{py_bin}"' if " " in py_bin else py_bin
+    cmd = f'{py_part} "{hook_script}"'
     return {
         "description": "codex-bridge lifecycle hooks for Leader-Executor event sync.",
         "hooks": {

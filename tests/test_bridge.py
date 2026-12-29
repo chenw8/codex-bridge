@@ -17,10 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
 
-from codex_bridge.engine import CodexBridgeEngine, _ActiveRun, _build_collaboration_mode, _permissions_approval_response
+from codex_bridge.engine import (
+    CodexBridgeEngine,
+    HEADLESS_EXECUTION_MIN_TIMEOUT,
+    _ActiveRun,
+    _build_collaboration_mode,
+    _build_user_input_answers,
+    _permissions_approval_response,
+)
 from codex_bridge.ledger import BridgeLedger
 from codex_bridge.mcp_server import MCPServer, TOOL_SPECS
-from codex_bridge.rollout import parse_rollout_summary
+from codex_bridge.rollout import parse_rollout_summary, tail_rollout_for_completion
 
 
 class TestBridgeCore(unittest.TestCase):
@@ -70,8 +77,12 @@ class TestBridgeCore(unittest.TestCase):
     def test_legacy_callback_migration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "ledger.sqlite"
-            with sqlite3.connect(str(db)) as con:
-                con.execute("CREATE TABLE callbacks (callback_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT, tool_name TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL, reply_text TEXT, created_at REAL NOT NULL, resolved_at REAL)")
+            con = sqlite3.connect(str(db))
+            try:
+                with con:
+                    con.execute("CREATE TABLE callbacks (callback_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT, tool_name TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL, reply_text TEXT, created_at REAL NOT NULL, resolved_at REAL)")
+            finally:
+                con.close()
             ledger = BridgeLedger(db)
             cid = ledger.create_callback("r", "t", "PermissionRequest", {})
             ledger.resolve_callback(cid, "reason", "decline")
@@ -191,7 +202,11 @@ class TestBridgeCore(unittest.TestCase):
                                          leader_approval=True, wait=False, open_desktop=False)
                 self.assertEqual(result["mode"], "headless_rpc" if mode == "auto" else "desktop_live")
                 row = ledger.get_run(run_id=result["run_id"])
-                self.assertEqual(row["meta"], {"custom": "preserved", "leader_approval": True})
+                self.assertEqual(row["meta"]["custom"], "preserved")
+                self.assertTrue(row["meta"]["leader_approval"])
+                self.assertGreaterEqual(row["meta"]["execution_timeout_seconds"], HEADLESS_EXECUTION_MIN_TIMEOUT)
+                if mode == "auto":
+                    self.assertIn("mode_switched_reason", result)
                 self.assertEqual(row["approvals_reviewer"], "user")
                 calls = rpc.request.call_args_list
                 target = "turn/start" if mode == "auto" else "thread/settings/update"
@@ -350,18 +365,34 @@ class TestBridgeCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.toml"
             trusted_dir = Path(td) / "trusted_repo"
+            (trusted_dir / ".git").mkdir(parents=True)
             sub_dir = trusted_dir / "nested" / "pkg"
+            plain_trusted_parent = Path(td) / "home_dir"
+            plain_sub_dir = plain_trusted_parent / "workspace" / "app"
             untrusted_dir = Path(td) / "untrusted_repo"
             sub_dir.mkdir(parents=True)
+            plain_sub_dir.mkdir(parents=True)
             untrusted_dir.mkdir(parents=True)
             cfg.write_text(
-                f'[projects."{trusted_dir}"]\ntrust_level = "trusted"\n\n[projects."{untrusted_dir}"]\ntrust_level = "untrusted"\n',
+                f"[projects.\"{str(trusted_dir).replace(os.sep, os.sep * 2)}\"]\ntrust_level = \"trusted\"\n\n"
+                f"[projects.\"{str(plain_trusted_parent).replace(os.sep, os.sep * 2)}\"]\ntrust_level = \"trusted\"\n\n"
+                f"[projects.'{untrusted_dir}']\ntrust_level = \"untrusted\"\n",
                 encoding="utf-8",
             )
             self.assertTrue(is_project_trusted(str(trusted_dir), config_path=cfg))
             self.assertTrue(is_project_trusted(str(sub_dir), config_path=cfg))
+            self.assertTrue(is_project_trusted(str(plain_trusted_parent), config_path=cfg))
+            self.assertFalse(is_project_trusted(str(plain_sub_dir), config_path=cfg))
             self.assertFalse(is_project_trusted(str(untrusted_dir), config_path=cfg))
             self.assertFalse(is_project_trusted(str(Path(td) / "other"), config_path=cfg))
+
+            # Also verify single-quoted Windows TOML literal keys ([projects.'...'])
+            cfg.write_text(
+                f"[projects.'{trusted_dir}']\ntrust_level = \"trusted\"\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(is_project_trusted(str(trusted_dir), config_path=cfg))
+            self.assertTrue(is_project_trusted(str(sub_dir), config_path=cfg))
 
             # Verify _start_desktop_live persists settings via thread/settings/update,
             # warns on untrusted project + modified PermissionRequest hook, and decouples monitor timeout.
@@ -433,6 +464,10 @@ class TestBridgeCore(unittest.TestCase):
 
             methods = [m for m, _ in rpc_calls]
             self.assertIn("thread/settings/update", methods)
+            self.assertIn("thread/name/set", methods)
+            self.assertIn("thread/unsubscribe", methods)
+            self.assertLess(methods.index("thread/name/set"), methods.index("thread/settings/update"))
+            self.assertLess(methods.index("thread/settings/update"), methods.index("thread/unsubscribe"))
             upd = next(p for m, p in rpc_calls if m == "thread/settings/update")
             self.assertEqual(upd["model"], "gpt-6.2-astra")
             self.assertEqual(upd["effort"], "high")
@@ -451,6 +486,245 @@ class TestBridgeCore(unittest.TestCase):
             snap = engine._build_run_snapshot(rid)
             self.assertEqual(snap["status"], "waiting_for_leader")
             self.assertEqual(snap["pending_callbacks"][0]["callback_id"], cb_id)
+
+    def test_headless_execution_timeout_decoupled_from_wait_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger = BridgeLedger(Path(td) / "ledger.sqlite")
+            engine = CodexBridgeEngine(ledger=ledger)
+            captured_timeouts = []
+
+            def fake_rpc_loop(active, open_desktop_on_finish, timeout_seconds):
+                captured_timeouts.append(timeout_seconds)
+
+            rpc = MagicMock()
+            rpc.request.side_effect = lambda method, params=None, **kw: (
+                {"thread": {"id": "thr_rpc_1", "model": "gpt-6.3-astra"}}
+                if method == "thread/start"
+                else {"turn": {"id": "turn_rpc_1"}}
+            )
+            with patch("codex_bridge.engine.StdioAppServerClient", return_value=rpc), \
+                 patch.object(engine, "_rpc_worker_loop", side_effect=fake_rpc_loop):
+                res = engine.run(
+                    cwd=td,
+                    prompt="Long headless task",
+                    mode="headless_rpc",
+                    wait=False,
+                    timeout_seconds=15.0,
+                )
+            time.sleep(0.05)
+            self.assertEqual(res["turn_id"], "turn_rpc_1")
+            self.assertGreaterEqual(res["execution_timeout_seconds"], HEADLESS_EXECUTION_MIN_TIMEOUT)
+            self.assertTrue(captured_timeouts and captured_timeouts[0] >= HEADLESS_EXECUTION_MIN_TIMEOUT)
+
+            # Explicit execution_timeout_seconds override is honored
+            captured_timeouts.clear()
+            with patch("codex_bridge.engine.StdioAppServerClient", return_value=rpc), \
+                 patch.object(engine, "_rpc_worker_loop", side_effect=fake_rpc_loop):
+                res2 = engine.run(
+                    cwd=td,
+                    prompt="Short bounded task",
+                    mode="headless_rpc",
+                    wait=False,
+                    timeout_seconds=15.0,
+                    execution_timeout_seconds=45.0,
+                )
+            time.sleep(0.05)
+            self.assertEqual(res2["execution_timeout_seconds"], 45.0)
+            self.assertEqual(captured_timeouts, [45.0])
+
+    def test_task_complete_error_and_run_turn_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "rollout.jsonl"
+            lines = [
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn_1"}},
+                {
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "turn_1",
+                        "turn_token_usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50, "total_tokens": 1050},
+                        "thread_token_usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50, "total_tokens": 1050},
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": "turn_1",
+                        "last_agent_message": None,
+                        "error": {"message": "Flagged for policy risk"},
+                        "duration_ms": 5000,
+                    },
+                },
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn_2"}},
+                {
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "turn_2",
+                        "turn_token_usage": {"input_tokens": 500, "cached_input_tokens": 400, "output_tokens": 80, "total_tokens": 580},
+                        "thread_token_usage": {"input_tokens": 1500, "cached_input_tokens": 1200, "output_tokens": 130, "total_tokens": 1630},
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": "turn_2",
+                        "last_agent_message": "Turn 2 succeeded cleanly.",
+                        "duration_ms": 2000,
+                    },
+                },
+            ]
+            rp.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            # tail_rollout_for_completion must classify Turn 1 error as 'failed', not 'completed'
+            st1, payload1, _ = tail_rollout_for_completion(str(rp), start_offset=0, timeout=2.0)
+            self.assertEqual(st1, "failed")
+            self.assertEqual(payload1["error"]["message"], "Flagged for policy risk")
+
+            summary = parse_rollout_summary(str(rp), target_turn_id="turn_1")
+            self.assertEqual(summary["target_turn"]["status"], "failed")
+            self.assertEqual(summary["target_turn"]["error"], "Flagged for policy risk")
+            self.assertEqual(summary["target_turn"]["token_usage"]["uncached_input_tokens"], 200)
+            self.assertEqual(summary["thread_token_usage"]["uncached_input_tokens"], 300)
+
+            # Querying historical run_1 must NOT inherit Turn 2's final answer
+            ledger = BridgeLedger(Path(td) / "ledger.sqlite")
+            engine = CodexBridgeEngine(ledger=ledger)
+            r1 = ledger.create_run("thr_iso", "desktop_live", td, status="failed", turn_id="turn_1", rollout_path=str(rp))
+            ledger.update_run(r1, error="Flagged for policy risk")
+            r2 = ledger.create_run("thr_iso", "desktop_live", td, status="completed", turn_id="turn_2", rollout_path=str(rp))
+            ledger.update_run(r2, last_message="Turn 2 succeeded cleanly.")
+
+            res1 = engine.get_result(run_id=r1)
+            self.assertEqual(res1["status"], "failed")
+            self.assertIsNone(res1["final_message"])
+            self.assertEqual(res1["error"], "Flagged for policy risk")
+            self.assertEqual(res1["turn_token_usage"]["uncached_input_tokens"], 200)
+
+            res2 = engine.get_result(run_id=r2)
+            self.assertEqual(res2["status"], "completed")
+            self.assertEqual(res2["final_message"], "Turn 2 succeeded cleanly.")
+            self.assertEqual(res2["turn_token_usage"]["uncached_input_tokens"], 100)
+
+    def test_async_user_question_detection_and_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "rollout.jsonl"
+            q_item = {
+                "type": "AgentMessage",
+                "id": "call_q1",
+                "content": [{"type": "Text", "text": "May I update test_foo.py:194?"}],
+                "phase": "final_answer",
+                "delivery": "async",
+                "questions": [{"title": "May I update test_foo.py:194?", "options": ["Allow", "Keep unchanged"]}],
+            }
+            rp.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn_q1"}},
+                        {"type": "event_msg", "payload": {"type": "item_completed", "turn_id": "turn_q1", "item": q_item}},
+                        {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn_q1", "last_agent_message": "Final done."}},
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Async question must not overwrite final_message and must be recorded under user_questions
+            summary = parse_rollout_summary(str(rp), target_turn_id="turn_q1")
+            self.assertEqual(summary["final_message"], "Final done.")
+            self.assertEqual(len(summary["target_turn"]["user_questions"]), 1)
+            self.assertEqual(summary["target_turn"]["user_questions"][0]["tool_name"], "request_user_input_async")
+
+            # Live detection in engine creates pending callback and replies via turn/steer (RPC) or codex queue (Desktop)
+            ledger = BridgeLedger(Path(td) / "ledger.sqlite")
+            engine = CodexBridgeEngine(ledger=ledger)
+            r_rpc = ledger.create_run("thr_q_rpc", "headless_rpc", td, status="running", turn_id="turn_q1")
+            act_rpc = _ActiveRun(r_rpc, "thr_q_rpc", "headless_rpc", any_changed=engine._any_state_changed)
+            act_rpc.turn_id = "turn_q1"
+            act_rpc.rpc = MagicMock()
+            engine._active_runs[r_rpc] = act_rpc
+
+            cb_id = engine._record_async_question(act_rpc, q_item, "turn_q1")
+            self.assertIsNotNone(cb_id)
+            assert cb_id is not None
+            # Duplicate item_id is ignored
+            self.assertIsNone(engine._record_async_question(act_rpc, q_item, "turn_q1"))
+            self.assertEqual(act_rpc.status, "waiting_for_leader")
+
+            reply_res = engine.reply_callback(cb_id, "Allow the one-line test update", wait=False)
+            self.assertEqual(reply_res["delivered_via"], "rpc_turn_steer")
+            act_rpc.rpc.request.assert_called_once()
+            self.assertEqual(act_rpc.rpc.request.call_args.args[0], "turn/steer")
+
+            # Desktop live async question reply falls back cleanly to `codex queue`
+            r_desk = ledger.create_run("thr_q_desk", "desktop_live", td, status="running", turn_id="turn_qd")
+            act_desk = _ActiveRun(r_desk, "thr_q_desk", "desktop_live", any_changed=engine._any_state_changed)
+            act_desk.turn_id = "turn_qd"
+            engine._active_runs[r_desk] = act_desk
+            cb_desk = engine._record_async_question(act_desk, q_item, "turn_qd")
+            self.assertIsNotNone(cb_desk)
+            assert cb_desk is not None
+            with patch("codex_bridge.engine.call_control_rpc", side_effect=RuntimeError("no daemon")), \
+                 patch("codex_bridge.engine.find_codex_bin", return_value="codex"), \
+                 patch("codex_bridge.engine.subprocess.run", return_value=MagicMock(returncode=0, stderr="")) as mock_q:
+                desk_reply = engine.reply_callback(cb_desk, "Allow update", wait=False)
+            self.assertEqual(desk_reply["delivered_via"], "codex_queue")
+            self.assertIn("--message", mock_q.call_args.args[0])
+
+            # Also verify structured question-id mapping for synchronous requestUserInput
+            answers = _build_user_input_answers(
+                {"questions": [{"id": "q_db", "header": "DB", "question": "SQLite or Postgres?"}]},
+                "Use SQLite",
+            )
+            self.assertEqual(answers, {"q_db": {"answers": ["Use SQLite"]}})
+
+    def test_concurrent_wait_wakes_immediately_on_any_callback_or_return_when_any(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger = BridgeLedger(Path(td) / "ledger.sqlite")
+            engine = CodexBridgeEngine(ledger=ledger)
+            r_a = ledger.create_run("thr_a", "headless_rpc", td, status="running")
+            r_b = ledger.create_run("thr_b", "headless_rpc", td, status="running")
+            act_a = _ActiveRun(r_a, "thr_a", "headless_rpc", any_changed=engine._any_state_changed)
+            act_b = _ActiveRun(r_b, "thr_b", "headless_rpc", any_changed=engine._any_state_changed)
+            engine._active_runs[r_a] = act_a
+            engine._active_runs[r_b] = act_b
+
+            def trigger_question() -> None:
+                time.sleep(0.1)
+                engine._record_async_question(
+                    act_b,
+                    {"type": "agentMessage", "id": "q_b1", "text": "Need decision", "delivery": "async", "questions": [{"title": "X or Y?"}]},
+                    "turn_b1",
+                )
+
+            threading.Thread(target=trigger_question, daemon=True).start()
+            t0 = time.monotonic()
+            res = engine.wait(run_ids=[r_a, r_b], timeout_seconds=4.0, return_when="all")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            by_id = {r["run_id"]: r for r in res["runs"]}
+            self.assertEqual(by_id[r_a]["status"], "running")
+            self.assertEqual(by_id[r_b]["status"], "waiting_for_leader")
+            self.assertTrue(by_id[r_b]["pending_callbacks"])
+
+            # Clear callback, test return_when='any' wakes when B completes while A is still running
+            cb_id = by_id[r_b]["pending_callbacks"][0]["callback_id"]
+            ledger.resolve_callback(cb_id, "Choose X")
+            ledger.update_run(r_b, status="running")
+            act_b.notify("running")
+
+            def finish_b() -> None:
+                time.sleep(0.1)
+                ledger.update_run(r_b, status="completed", last_message="B done")
+                act_b.notify("completed")
+
+            threading.Thread(target=finish_b, daemon=True).start()
+            t1 = time.monotonic()
+            res_any = engine.wait(run_ids=[r_a, r_b], timeout_seconds=4.0, return_when="any")
+            self.assertLess(time.monotonic() - t1, 1.5)
+            by_id2 = {r["run_id"]: r for r in res_any["runs"]}
+            self.assertEqual(by_id2[r_b]["status"], "completed")
+            self.assertEqual(by_id2[r_a]["status"], "running")
 
 
 if __name__ == "__main__":

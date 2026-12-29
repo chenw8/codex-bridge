@@ -52,6 +52,8 @@ class StdioAppServerClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         self._write_lock = threading.Lock()
@@ -160,6 +162,11 @@ class StdioAppServerClient:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=2.0)
+            return
         except Exception:
             pass
         try:
