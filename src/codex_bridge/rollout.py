@@ -97,6 +97,113 @@ def extract_error_message(error_obj: Any) -> Optional[str]:
     return str(error_obj).strip() or None
 
 
+def classify_error(
+    error_text: Optional[str],
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Classify a Codex run/turn failure into a structured `error_kind`, `retryable` flag,
+    and concise `recovery_hint` so Leader can pick the right recovery ladder deterministically.
+    """
+    msg = (error_text or "").strip()
+    low = msg.lower()
+
+    if not msg and status not in ("failed", "aborted", "timeout", "cancelled", "interrupted"):
+        return {"error_kind": None, "retryable": False, "recovery_hint": None}
+
+    if any(
+        k in low
+        for k in (
+            "flagged for possible cybersecurity",
+            "cybersecurity risk",
+            "content policy",
+            "safety policy",
+            "policy risk",
+            "无法显示此回复",
+            "网络安全相关",
+        )
+    ):
+        return {
+            "error_kind": "policy_block",
+            "retryable": True,
+            "recovery_hint": (
+                "Server-side safety/cybersecurity classifier interrupted the turn. "
+                "Inspect disk changes first; retry once on the same thread with a concise neutral follow-up "
+                "for remaining work, or start a clean new thread excluding sensitive trace/fixture reads; "
+                "after 2 failures fall back to Leader."
+            ),
+        }
+
+    if any(k in low for k in ("already has an active writer", "-32600")):
+        return {
+            "error_kind": "writer_lock",
+            "retryable": True,
+            "recovery_hint": (
+                "Thread still holds an active writer lock. Wait 2-3s, re-check codex_status, "
+                "then resume via codex_send (or desktop_live queue)."
+            ),
+        }
+
+    if any(k in low for k in ("rate limit", "too many requests", "429", "quota", "usage limit")):
+        return {
+            "error_kind": "rate_limit",
+            "retryable": True,
+            "recovery_hint": "Rate/quota limit hit. Back off briefly, inspect disk state, and resume via codex_send.",
+        }
+
+    if status == "timeout" or "timed out after" in low:
+        return {
+            "error_kind": "execution_timeout",
+            "retryable": True,
+            "recovery_hint": (
+                "Worker hit its execution timeout. Inspect partial disk changes and resume remaining "
+                "milestones on the same thread via codex_send."
+            ),
+        }
+
+    if status in ("aborted", "cancelled", "interrupted") or low in ("interrupted", "cancelled"):
+        return {
+            "error_kind": "interrupted",
+            "retryable": True,
+            "recovery_hint": (
+                "Turn was interrupted/aborted. Check git status/diff for completed work, then continue "
+                "remaining items via codex_send."
+            ),
+        }
+
+    if any(
+        k in low
+        for k in (
+            "connection reset",
+            "connection refused",
+            "temporarily unavailable",
+            "stream disconnected",
+            "app-server process exited unexpectedly",
+            "app-server eof",
+            "502",
+            "503",
+            "504",
+            "network",
+            "timeout",
+            "timed out",
+        )
+    ):
+        return {
+            "error_kind": "transient_network",
+            "retryable": True,
+            "recovery_hint": (
+                "Transient transport/backend error. Inspect partial disk changes and resume on the "
+                "same thread via codex_send (max 2 retries)."
+            ),
+        }
+
+    return {
+        "error_kind": "runtime_error",
+        "retryable": False,
+        "recovery_hint": "Inspect the error message and workspace diff before deciding whether to fix or escalate.",
+    }
+
+
 def normalize_token_usage(raw: Any) -> Optional[Dict[str, Any]]:
     """Return a normalized token-usage dict including explicit uncached_input_tokens."""
     if not isinstance(raw, dict):

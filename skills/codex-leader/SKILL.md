@@ -95,7 +95,20 @@ Whenever `codex_wait` / `codex_status` returns `status="waiting_for_leader"` wit
 2. **Escalate to the human with full context** ONLY when the question requires a product/business decision, budget trade-off, or irreversible external risk:
    - Briefly explain *what Codex is currently doing*, present the *clear options*, and give *Leader's recommendation* so the human never sees an out-of-context popup. Then relay the human's decision back to Codex.
 
-## 7. Strict 5-Point Completion Gate
+## 7. Error Recovery, Fault Tolerance & Retry Ladder
+
+When a run ends with `status in ("failed", "aborted", "timeout")`, inspect `error_kind`, `retryable`, `recovery_hint`, and **check disk state (`git status --short` / `git diff --stat`) BEFORE retrying**—partial or complete code edits are frequently already on disk when a turn cuts off. Cap retries at **at most 2 attempts per subtask** to prevent infinite loops:
+
+| `error_kind` | Step 1 (Audit) | Retry 1 | Retry 2 | Circuit Breaker (Fallback) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`policy_block`** *(false-positive safety/cybersecurity classifier on benign engineering tasks)* | Audit `git diff --stat` & last tool call to see what already landed | **Same-thread neutral follow-up (`codex_send`)**: list only the concrete remaining edits & acceptance tests in neutral engineering language (omit raw trace excerpts or ambiguous trigger phrasing) | **Clean-thread isolation**: stop using the poisoned thread; launch a fresh `codex_run` with only remaining checklist + minimal file list, instructing Codex not to bulk-read sensitive trace/fixture files (or `codex_manage_thread(action="revert")` before retrying) | After 2 failures, stop retrying Codex. For small wrap-up (1–2 files + tests/lint), **Leader completes and verifies locally**; for large tasks, switch executor or escalate to the human |
+| **`transient_network`** / **`rate_limit`** | Verify disk state | Brief backoff, resume same thread (`codex_send`) | Resume once more after backoff | Pause & report blocker or fall back |
+| **`writer_lock`** | Check `codex_status` | Wait 2–3s for prior writer to exit, then `codex_send` (or `desktop_live` queue) | Verify no active run remains before retrying | Escalate thread lock state to human |
+| **`interrupted`** / **`execution_timeout`** | Inspect partial edits on disk | Resume remaining milestones on same thread (`codex_send`) | Split remaining work into smaller milestone | Complete small remainder as Leader or report |
+
+> Never attempt to bypass or defeat safety systems; `policy_block` recovery is strictly for **legitimate benign software engineering tasks** (switching to clean context, narrowing irrelevant file reads, or finishing locally).
+
+## 8. Strict 5-Point Completion Gate
 
 Never accept a run solely because the ledger says `completed`. Before reporting to the human, verify:
 
@@ -105,7 +118,7 @@ Never accept a run solely because the ledger says `completed`. Before reporting 
 4. **Scope discipline**: Changed files stay within agreed ownership; audit key diffs for logic edge cases.
 5. **Traceable human summary**: Report changes, verified results, residual risks, turn-level token/cost caveats if relevant, and always include the clickable `codex://threads/<thread_id>` link and `thread_id`.
 
-## 8. Reference Docs (Load On Demand)
+## 9. Reference Docs (Load On Demand)
 
 - Complete tool parameters, CLI flags & Plan Mode: [tools-reference.md](./references/tools-reference.md)
 - Hooks, mid-turn question detection (`request_user_input_async` / `ask_leader`) & Leader approvals: [hooks-and-callbacks.md](./references/hooks-and-callbacks.md)

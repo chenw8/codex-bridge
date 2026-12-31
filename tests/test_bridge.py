@@ -27,7 +27,7 @@ from codex_bridge.engine import (
 )
 from codex_bridge.ledger import BridgeLedger
 from codex_bridge.mcp_server import MCPServer, TOOL_SPECS
-from codex_bridge.rollout import parse_rollout_summary, tail_rollout_for_completion
+from codex_bridge.rollout import classify_error, parse_rollout_summary, tail_rollout_for_completion
 
 
 class TestBridgeCore(unittest.TestCase):
@@ -599,12 +599,35 @@ class TestBridgeCore(unittest.TestCase):
             self.assertEqual(res1["status"], "failed")
             self.assertIsNone(res1["final_message"])
             self.assertEqual(res1["error"], "Flagged for policy risk")
+            self.assertEqual(res1["error_kind"], "policy_block")
+            self.assertTrue(res1["retryable"])
+            self.assertIn("recovery_hint", res1)
             self.assertEqual(res1["turn_token_usage"]["uncached_input_tokens"], 200)
 
             res2 = engine.get_result(run_id=r2)
             self.assertEqual(res2["status"], "completed")
             self.assertEqual(res2["final_message"], "Turn 2 succeeded cleanly.")
+            self.assertNotIn("error_kind", res2)
             self.assertEqual(res2["turn_token_usage"]["uncached_input_tokens"], 100)
+
+    def test_error_classification_taxonomy(self) -> None:
+        cases = [
+            ("This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing.", "failed", "policy_block", True),
+            ("Codex RPC error on thread/resume: {'code': -32600, 'message': 'thread x already has an active writer'}", "failed", "writer_lock", True),
+            ("HTTP 429 rate limit exceeded", "failed", "rate_limit", True),
+            ("Timed out after 300s waiting for Codex completion", "timeout", "execution_timeout", True),
+            ("interrupted", "aborted", "interrupted", True),
+            ("Codex app-server process exited unexpectedly", "failed", "transient_network", True),
+            ("Unexpected JSON schema bug", "failed", "runtime_error", False),
+            (None, "completed", None, False),
+        ]
+        for msg, status, expected_kind, expected_retryable in cases:
+            with self.subTest(expected_kind=expected_kind):
+                info = classify_error(msg, status=status)
+                self.assertEqual(info["error_kind"], expected_kind)
+                self.assertEqual(info["retryable"], expected_retryable)
+                if expected_kind is not None:
+                    self.assertTrue(info["recovery_hint"])
 
     def test_async_user_question_detection_and_reply(self) -> None:
         with tempfile.TemporaryDirectory() as td:

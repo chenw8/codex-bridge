@@ -20,6 +20,7 @@ from .config import (
 )
 from .ledger import BridgeLedger
 from .rollout import (
+    classify_error,
     extract_async_question_item,
     extract_error_message,
     find_rollout_path,
@@ -753,10 +754,15 @@ class CodexBridgeEngine:
                 last_message=final_msg,
                 error=err,
             )
+            err_info = classify_error(err, status=status) if status != "completed" else None
             self.ledger.record_event(
                 source="bridge_tailer",
                 event_type=f"run_{status}",
-                payload={"last_agent_message": final_msg, "error": err},
+                payload={
+                    "last_agent_message": final_msg,
+                    "error": err,
+                    **({"error_kind": err_info["error_kind"], "retryable": err_info["retryable"]} if err_info and err_info["error_kind"] else {}),
+                },
                 thread_id=active.thread_id,
                 turn_id=active.turn_id,
                 run_id=active.run_id,
@@ -1088,10 +1094,15 @@ class CodexBridgeEngine:
                 last_message=final_answer,
                 error=err,
             )
+            err_info = classify_error(err, status=status) if status != "completed" else None
             self.ledger.record_event(
                 source="bridge_rpc",
                 event_type=f"run_{status}",
-                payload={"last_agent_message": final_answer, "error": err},
+                payload={
+                    "last_agent_message": final_answer,
+                    "error": err,
+                    **({"error_kind": err_info["error_kind"], "retryable": err_info["retryable"]} if err_info and err_info["error_kind"] else {}),
+                },
                 thread_id=active.thread_id,
                 turn_id=active.turn_id,
                 run_id=active.run_id,
@@ -1614,6 +1625,13 @@ class CodexBridgeEngine:
             if goal_row:
                 out["goal"] = goal_row
 
+        if out["status"] in ("failed", "aborted", "timeout", "cancelled", "interrupted") or out.get("error"):
+            err_info = classify_error(out.get("error"), status=out["status"])
+            if err_info["error_kind"]:
+                out["error_kind"] = err_info["error_kind"]
+                out["retryable"] = err_info["retryable"]
+                out["recovery_hint"] = err_info["recovery_hint"]
+
         return out
 
     # ------------------------------------------------------------------
@@ -1713,6 +1731,12 @@ class CodexBridgeEngine:
         }
         if user_questions:
             out["user_questions"] = user_questions
+        if status in ("failed", "aborted", "timeout", "cancelled", "interrupted") or error:
+            err_info = classify_error(error, status=status)
+            if err_info["error_kind"]:
+                out["error_kind"] = err_info["error_kind"]
+                out["retryable"] = err_info["retryable"]
+                out["recovery_hint"] = err_info["recovery_hint"]
         return out
 
     def list_threads(

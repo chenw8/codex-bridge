@@ -12,7 +12,7 @@ All 15 tools exposed by `codex-bridge-mcp`:
 | `codex_interrupt` | Interrupt an active turn (`headless_rpc` sends real `turn/interrupt`; `desktop_live` stops local tailer only) | `run_id?`, `thread_id?` |
 | `codex_status` | Inspect active/recent Leader runs, pending callbacks/questions, unacked Hook count | `run_id?`, `thread_id?`, `leader_task_id?`, `limit?` |
 | `codex_wait` | Wait concurrently for async runs/threads; wakes immediately on any `waiting_for_leader` question/approval | `run_ids?`, `thread_ids?`, `timeout_seconds?` (default `120`, keep `<=150`), `return_when?` (`all`\|`any`) |
-| `codex_get_result` | Read-only Leader summary scoped to `run_id` (exact turn) or `thread_id` (latest turn), with `turn_token_usage` & `thread_token_usage` (`uncached_input_tokens`) | `thread_id?`, `run_id?`, `include_tool_outputs?`, `max_turns?` |
+| `codex_get_result` | Read-only Leader summary scoped to `run_id` (exact turn) or `thread_id` (latest turn), with `turn_token_usage`, `thread_token_usage` (`uncached_input_tokens`), and structured failure fields (`error_kind`, `retryable`, `recovery_hint`) | `thread_id?`, `run_id?`, `include_tool_outputs?`, `max_turns?` |
 | `codex_list_threads` | List Leader ledger threads (`leader_only=true`) or all Codex threads | `cwd?`, `leader_only?`, `leader_task_id?`, `search_term?`, `archived?`, `limit?` |
 | `codex_read_thread` | Read-only multi-turn trajectory inspection | `thread_id`, `max_turns?`, `include_tool_outputs?` |
 | `codex_manage_thread` | Open in Desktop, rename, archive, unarchive, delete, fork, revert, section move | `thread_id`, `action`, `name?`, `last_turn_id?`, `section_id?` |
@@ -25,6 +25,7 @@ All 15 tools exposed by `codex-bridge-mcp`:
 - `timeout_seconds` on `codex_run` / `codex_send` / `codex_wait` / `codex_reply_callback` controls **synchronous waiting only**. Keep `codex_wait(timeout_seconds=...)` at `60–150s` so MCP clients with a 3-minute per-call limit never time out.
 - Background worker execution (`headless_rpc`) and rollout monitoring (`desktop_live`) are decoupled and default to `max(timeout_seconds, 3600s)`. Pass `execution_timeout_seconds` only if you intentionally want a shorter or longer worker lifetime.
 - When `codex_run` or `codex_send` auto-switches from `desktop_live` to `headless_rpc`, the response includes `mode_switched_reason` and `execution_timeout_seconds`.
+- When a run fails, aborts, or times out, `codex_wait`, `codex_status`, and `codex_get_result` expose `error_kind` (`policy_block` | `writer_lock` | `rate_limit` | `execution_timeout` | `interrupted` | `transient_network` | `runtime_error`), `retryable`, and `recovery_hint`.
 
 ## Plan Mode and Leader Approval
 
